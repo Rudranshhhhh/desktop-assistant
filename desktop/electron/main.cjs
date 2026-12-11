@@ -1,4 +1,4 @@
-const { app, BrowserWindow, globalShortcut, ipcMain, Tray, Menu, nativeImage, dialog } = require("electron");
+const { app, BrowserWindow, globalShortcut, ipcMain, Tray, Menu, nativeImage, dialog, Notification, powerMonitor } = require("electron");
 const { spawn } = require("child_process");
 const { randomUUID } = require("crypto");
 const path = require("path");
@@ -8,6 +8,10 @@ let companionWindow;
 let tray;
 let backendProcess;
 let pushToTalkActive = false;
+let companionCollapsedBounds;
+let companionExpanded = false;
+let reminderPollTimer;
+let reminderPollActive = false;
 const backendUrl = "http://127.0.0.1:8765";
 const isDevelopment = !app.isPackaged && process.env.JARVIS_PRODUCTION !== "1";
 
@@ -45,7 +49,7 @@ async function ensureBackend() {
 }
 
 function loadFrontend(window, hash = "") {
-  if (isDevelopment) return window.loadURL(`http://127.0.0.1:5173/${hash}`);
+  if (isDevelopment) return window.loadURL(`http://127.0.0.1:5173/${hash ? `#${hash}` : ""}`);
   return window.loadFile(path.join(__dirname, "..", "dist", "index.html"), { hash });
 }
 
@@ -100,11 +104,65 @@ function createCompanionWindow() {
   });
 }
 
+async function deliverDueReminders() {
+  if (reminderPollActive) return;
+  reminderPollActive = true;
+  try {
+    const deliveries = await backendRequest("/api/reminders/deliveries/claim", {
+      method: "POST",
+    });
+    for (const delivery of deliveries) {
+      try {
+        if (!Notification.isSupported()) {
+          throw new Error("Windows notifications are not supported.");
+        }
+        const notification = new Notification({
+          title: delivery.title,
+          body: delivery.missed
+            ? `${delivery.body || "Reminder"} (missed while JARVIS was unavailable)`
+            : delivery.body || "Reminder",
+        });
+        notification.on("click", () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.show();
+            mainWindow.focus();
+          }
+        });
+        notification.show();
+        await backendRequest(
+          `/api/reminders/deliveries/${delivery.delivery_id}/delivered`,
+          { method: "POST" },
+        );
+      } catch (error) {
+        try {
+          await backendRequest(
+            `/api/reminders/deliveries/${delivery.delivery_id}/failed`,
+            {
+              method: "POST",
+              body: JSON.stringify({ error: error.message }),
+            },
+          );
+        } catch (recordError) {
+          console.error("Could not record reminder delivery failure:", recordError);
+        }
+        console.error("Reminder notification failed:", error);
+      }
+    }
+  } catch (error) {
+    console.error("Could not check for due reminders:", error);
+  } finally {
+    reminderPollActive = false;
+  }
+}
+
 app.whenReady().then(() => {
   ensureBackend()
     .then(() => {
       createMainWindow();
       createCompanionWindow();
+      void deliverDueReminders();
+      reminderPollTimer = setInterval(() => { void deliverDueReminders(); }, 30000);
+      powerMonitor.on("resume", deliverDueReminders);
     })
     .catch((error) => {
       dialog.showErrorBox("JARVIS backend unavailable", `${error.message}\n\nCheck backend/.venv and backend/.env.`);
@@ -172,12 +230,48 @@ ipcMain.handle("jarvis:state", async () => {
   }
 });
 
+ipcMain.on("jarvis:companion-popover", (event, open) => {
+  if (
+    event.sender !== companionWindow?.webContents ||
+    !companionWindow ||
+    companionWindow.isDestroyed() ||
+    typeof open !== "boolean"
+  ) return;
+
+  if (open) {
+    if (companionExpanded) return;
+    companionCollapsedBounds = companionWindow.getBounds();
+    const expandedWidth = 330;
+    const expandedHeight = 144;
+    const workArea = require("electron").screen.getDisplayMatching(companionCollapsedBounds).workArea;
+    const x = companionCollapsedBounds.x + companionCollapsedBounds.width / 2 - (expandedWidth - 38);
+    const y = companionCollapsedBounds.y + companionCollapsedBounds.height / 2 - expandedHeight / 2;
+    companionWindow.setBounds({
+      x: Math.round(Math.max(workArea.x, Math.min(x, workArea.x + workArea.width - expandedWidth))),
+      y: Math.round(Math.max(workArea.y, Math.min(y, workArea.y + workArea.height - expandedHeight))),
+      width: expandedWidth,
+      height: expandedHeight,
+    });
+    companionExpanded = true;
+    return;
+  }
+
+  if (!companionExpanded) return;
+  companionWindow.setBounds(companionCollapsedBounds);
+  companionCollapsedBounds = undefined;
+  companionExpanded = false;
+});
+
 ipcMain.handle("jarvis:chat", async (_event, messages, conversationId) => {
   try {
     const response = await fetch("http://127.0.0.1:8765/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ messages, conversation_id: conversationId }),
+      body: JSON.stringify({
+        messages,
+        conversation_id: conversationId,
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+      }),
     });
 
     const payload = await response.json();
@@ -208,6 +302,7 @@ ipcMain.handle("jarvis:voice-chat", async (_event, audio, contentType, conversat
     const form = new FormData();
     form.append("session_id", sessionId || randomUUID());
     if (conversationId) form.append("conversation_id", conversationId);
+    form.append("timezone_name", Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
     form.append("audio", new Blob([audio], { type: contentType }), "recording.webm");
     const response = await fetch(`${backendUrl}/api/voice/chat`, { method: "POST", body: form });
     const payload = await response.json();
@@ -247,7 +342,157 @@ ipcMain.handle("jarvis:microphones", async () => {
 ipcMain.handle("jarvis:conversations", () => backendRequest("/api/conversations"));
 ipcMain.handle("jarvis:create-conversation", () => backendRequest("/api/conversations", { method: "POST" }));
 ipcMain.handle("jarvis:conversation", (_event, id) => backendRequest(`/api/conversations/${id}`));
-ipcMain.handle("jarvis:memories", () => backendRequest("/api/memories"));
+ipcMain.handle("jarvis:memories", (_event, includeArchived = false) => backendRequest(`/api/memories?include_archived=${Boolean(includeArchived)}`));
+ipcMain.handle("jarvis:memory-dashboard", () => backendRequest("/api/memories/dashboard"));
+ipcMain.handle("jarvis:pending-memories", () => backendRequest("/api/memories/pending"));
+ipcMain.handle("jarvis:update-pending-memory", (_event, id, candidate) => backendRequest(`/api/memories/pending/${encodeURIComponent(id)}`, {
+  method: "PUT",
+  body: JSON.stringify(candidate),
+}));
+ipcMain.handle("jarvis:confirm-pending-memory", (_event, id) => backendRequest(`/api/memories/pending/${encodeURIComponent(id)}/confirm`, {
+  method: "POST",
+}));
+ipcMain.handle("jarvis:reject-pending-memory", (_event, id) => backendRequest(`/api/memories/pending/${encodeURIComponent(id)}/reject`, {
+  method: "POST",
+}));
+ipcMain.handle("jarvis:memory-history", (_event, id) => backendRequest(`/api/memories/${id}/history`));
+ipcMain.handle("jarvis:archive-memory", (_event, id, archived) => backendRequest(`/api/memories/${id}/archive?archived=${Boolean(archived)}`, {
+  method: "POST",
+}));
+ipcMain.handle("jarvis:memory-settings", (_event, policy) => backendRequest("/api/privacy/memory-settings", {
+  method: "PUT",
+  body: JSON.stringify(policy),
+}));
+ipcMain.handle("jarvis:export-personal-data", () => backendRequest("/api/privacy/export"));
+ipcMain.handle("jarvis:delete-all-personal-data", () => backendRequest("/api/privacy/delete-all", {
+  method: "POST",
+  body: JSON.stringify({ confirm: true }),
+}));
+ipcMain.handle("jarvis:projects", () => backendRequest("/api/projects"));
+ipcMain.handle("jarvis:project-summary", (_event, id) => backendRequest(`/api/projects/${id}/summary`));
+ipcMain.handle("jarvis:create-project", (_event, project) => backendRequest("/api/projects", {
+  method: "POST",
+  body: JSON.stringify(project),
+}));
+ipcMain.handle("jarvis:update-project", (_event, id, project) => backendRequest(`/api/projects/${id}`, {
+  method: "PATCH",
+  body: JSON.stringify(project),
+}));
+ipcMain.handle("jarvis:delete-project", (_event, id) => backendRequest(`/api/projects/${id}`, {
+  method: "DELETE",
+}));
+ipcMain.handle("jarvis:tasks", () => backendRequest("/api/tasks"));
+ipcMain.handle("jarvis:prioritized-tasks", () => backendRequest("/api/tasks/prioritized"));
+ipcMain.handle("jarvis:create-task", (_event, task) => backendRequest("/api/tasks", {
+  method: "POST",
+  body: JSON.stringify(task),
+}));
+ipcMain.handle("jarvis:update-task", (_event, id, task) => backendRequest(`/api/tasks/${id}`, {
+  method: "PATCH",
+  body: JSON.stringify(task),
+}));
+ipcMain.handle("jarvis:delete-task", (_event, id) => backendRequest(`/api/tasks/${id}`, {
+  method: "DELETE",
+}));
+ipcMain.handle("jarvis:complete-task", (_event, id) => backendRequest(`/api/tasks/${id}/complete`, {
+  method: "POST",
+}));
+ipcMain.handle("jarvis:events", () => backendRequest("/api/events"));
+ipcMain.handle("jarvis:create-event", (_event, event) => backendRequest("/api/events", {
+  method: "POST",
+  body: JSON.stringify(event),
+}));
+ipcMain.handle("jarvis:update-event", (_event, id, event) => backendRequest(`/api/events/${id}`, {
+  method: "PATCH",
+  body: JSON.stringify(event),
+}));
+ipcMain.handle("jarvis:update-event-exception", (_event, id, occurrenceDate, exception) => backendRequest(
+  `/api/events/${id}/exceptions/${encodeURIComponent(occurrenceDate)}`,
+  { method: "PUT", body: JSON.stringify(exception) },
+));
+ipcMain.handle("jarvis:delete-event-exception", (_event, id, occurrenceDate) => backendRequest(
+  `/api/events/${id}/exceptions/${encodeURIComponent(occurrenceDate)}`,
+  { method: "DELETE" },
+));
+ipcMain.handle("jarvis:archive-event", (_event, id) => backendRequest(`/api/events/${id}`, {
+  method: "DELETE",
+}));
+ipcMain.handle("jarvis:availability", (_event, day, timezone) => backendRequest(
+  `/api/availability/day/${encodeURIComponent(day)}?timezone=${encodeURIComponent(timezone)}`,
+));
+ipcMain.handle("jarvis:schedule-preferences", () => backendRequest("/api/schedule/preferences"));
+ipcMain.handle("jarvis:update-schedule-preferences", (_event, preferences) => backendRequest(
+  "/api/schedule/preferences",
+  { method: "PUT", body: JSON.stringify(preferences) },
+));
+ipcMain.handle("jarvis:propose-plan", (_event, planType, startDate, timezone) => backendRequest(
+  `/api/planning/${encodeURIComponent(planType)}`,
+  {
+    method: "POST",
+    body: JSON.stringify({ start_date: startDate, timezone }),
+  },
+));
+ipcMain.handle("jarvis:get-plan-for-date", (_event, planType, requestedDate) => backendRequest(
+  `/api/planning/${encodeURIComponent(planType)}/${encodeURIComponent(requestedDate)}`,
+));
+ipcMain.handle("jarvis:approve-plan", (_event, id) => backendRequest(`/api/planning/${id}/approve`, {
+  method: "POST",
+}));
+ipcMain.handle("jarvis:reject-plan", (_event, id) => backendRequest(`/api/planning/${id}/reject`, {
+  method: "POST",
+}));
+ipcMain.handle("jarvis:move-plan-block", (_event, planId, blockId, start) => backendRequest(
+  `/api/planning/${planId}/blocks/${blockId}`,
+  { method: "PATCH", body: JSON.stringify({ start_datetime: start }) },
+));
+ipcMain.handle("jarvis:reminders", () => backendRequest("/api/reminders"));
+ipcMain.handle("jarvis:reminder-status", () => backendRequest("/api/reminders/status"));
+ipcMain.handle("jarvis:create-reminder", (_event, reminder) => backendRequest("/api/reminders", {
+  method: "POST",
+  body: JSON.stringify(reminder),
+}));
+ipcMain.handle("jarvis:update-reminder", (_event, id, reminder) => backendRequest(`/api/reminders/${id}`, {
+  method: "PATCH",
+  body: JSON.stringify(reminder),
+}));
+ipcMain.handle("jarvis:cancel-reminder", (_event, id) => backendRequest(`/api/reminders/${id}`, {
+  method: "DELETE",
+}));
+ipcMain.handle("jarvis:snooze-reminder", (_event, id, minutes) => backendRequest(`/api/reminders/${id}/snooze`, {
+  method: "POST",
+  body: JSON.stringify({ minutes }),
+}));
+ipcMain.handle("jarvis:dismiss-reminder", (_event, id) => backendRequest(`/api/reminders/${id}/dismiss`, {
+  method: "POST",
+}));
+ipcMain.handle("jarvis:complete-reminder", (_event, id) => backendRequest(`/api/reminders/${id}/complete`, {
+  method: "POST",
+}));
+ipcMain.handle("jarvis:reminder-settings", () => backendRequest("/api/reminders/settings"));
+ipcMain.handle("jarvis:update-reminder-settings", (_event, enabled) => backendRequest(
+  "/api/reminders/settings",
+  { method: "PUT", body: JSON.stringify({ enabled }) },
+));
+ipcMain.handle("jarvis:timetable-previews", () => backendRequest("/api/timetable/preview"));
+ipcMain.handle("jarvis:timetables", () => backendRequest("/api/timetable"));
+ipcMain.handle("jarvis:import-timetable", async (_event, bytes, filename, title, timezone) => {
+  const form = new FormData();
+  form.append("file", new Blob([bytes]), filename);
+  form.append("title", title);
+  form.append("timezone_name", timezone);
+  return backendRequest("/api/timetable/import", { method: "POST", body: form });
+});
+ipcMain.handle("jarvis:update-timetable-preview", (_event, id, preview) => backendRequest(`/api/timetable/preview/${encodeURIComponent(id)}`, {
+  method: "PUT",
+  body: JSON.stringify(preview),
+}));
+ipcMain.handle("jarvis:confirm-timetable", (_event, id, replaceImportId) => backendRequest(`/api/timetable/confirm/${encodeURIComponent(id)}`, {
+  method: "POST",
+  body: JSON.stringify({ replace_import_id: replaceImportId || null }),
+}));
+ipcMain.handle("jarvis:archive-timetable", (_event, id) => backendRequest(`/api/timetable/${encodeURIComponent(id)}`, {
+  method: "DELETE",
+}));
 ipcMain.handle("jarvis:activity", () => backendRequest("/api/activity"));
 ipcMain.handle("jarvis:skills", () => backendRequest("/api/skills"));
 ipcMain.handle("jarvis:settings", () => backendRequest("/api/settings"));
@@ -280,6 +525,7 @@ ipcMain.handle("jarvis:approval", (_event, id, approved) => backendRequest(`/api
 
 app.on("will-quit", () => globalShortcut.unregisterAll());
 app.on("before-quit", () => {
+  if (reminderPollTimer) clearInterval(reminderPollTimer);
   if (backendProcess && !backendProcess.killed) backendProcess.kill();
 });
 

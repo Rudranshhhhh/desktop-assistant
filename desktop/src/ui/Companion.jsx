@@ -19,8 +19,12 @@ export default function Companion() {
     };
   }, []);
 
+  useEffect(() => {
+    window.jarvis?.setCompanionPopover(open);
+  }, [open]);
+
   return (
-    <div className={`companion-root companion-${assistantState.state.toLowerCase()}`}>
+    <div className={`companion-root${open ? " companion-open" : ""} companion-${assistantState.state.toLowerCase()}`}>
       {open && <div className="companion-popover">
         <b>JARVIS</b>
         <p>{assistantState.message || "I'm here."}</p>

@@ -3,7 +3,15 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const source = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8");
+assert.ok(source.includes('window.loadURL(`http://127.0.0.1:5173/${hash ? `#${hash}` : ""}`)'));
+assert.ok(source.includes('ipcMain.on("jarvis:companion-popover"'));
+
 const handlers = [
+  "jarvis:project-summary",
+  "jarvis:create-event",
+  "jarvis:update-event",
+  "jarvis:update-event-exception",
+  "jarvis:delete-event-exception",
   "jarvis:voice-chat",
   "jarvis:voice-session",
   "jarvis:voice-cancel",
@@ -29,4 +37,4 @@ for (const name of handlers) {
   assert.equal(chatHandlerBody.includes(`ipcMain.handle("${name}"`), false);
 }
 
-console.log("Electron voice IPC registration checks passed.");
+console.log("Electron IPC registration checks passed.");

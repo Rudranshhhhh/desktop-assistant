@@ -24,6 +24,8 @@ class GroqClient:
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
+        response_format: dict[str, Any] | None = None,
+        max_tokens: int = 1024,
     ) -> dict[str, Any]:
         if not self.api_key:
             raise GroqClientError(
@@ -38,11 +40,13 @@ class GroqClient:
             "model": self.model,
             "messages": messages,
             "temperature": 0.7,
-            "max_tokens": 1024,
+            "max_tokens": max(1, min(max_tokens, 8192)),
         }
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        if response_format:
+            payload["response_format"] = response_format
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",

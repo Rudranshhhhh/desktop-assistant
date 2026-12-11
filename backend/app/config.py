@@ -8,6 +8,7 @@ class Settings(BaseSettings):
     groq_model: str = "openai/gpt-oss-120b"
     jarvis_host: str = "127.0.0.1"
     jarvis_port: int = 8765
+    jarvis_data_dir: str = ""
     jarvis_approved_dirs: str = ""
     max_tool_iterations: int = 5
     jarvis_state_reset_seconds: float = 4.0

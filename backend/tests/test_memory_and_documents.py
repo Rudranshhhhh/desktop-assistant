@@ -13,6 +13,8 @@ from app.tools.registry import ToolDefinition, ToolRegistry
 from app.security.permissions import PermissionLevel
 from pydantic import BaseModel
 
+TEST_DATABASE_KEY = b"x" * 32
+
 
 class EmptyArgs(BaseModel):
     pass
@@ -22,13 +24,13 @@ class PersistenceTests(unittest.TestCase):
     def test_conversation_and_memory_survive_store_reopen(self):
         with tempfile.TemporaryDirectory() as root:
             path = str(Path(root) / "jarvis.sqlite3")
-            first = Database(path)
+            first = Database(path, TEST_DATABASE_KEY)
             conversations = ConversationStore(first)
             created = conversations.create("Phoenix")
             conversations.add_message(created["id"], "user", "Hello")
             MemoryManager(first).save("project", "Phoenix", "A self-healing system.")
 
-            second = Database(path)
+            second = Database(path, TEST_DATABASE_KEY)
             loaded = ConversationStore(second).get(created["id"])
             self.assertEqual(loaded["messages"][0]["content"], "Hello")
             self.assertEqual(MemoryManager(second).context("Phoenix")[0]["content"], "A self-healing system.")
@@ -47,7 +49,7 @@ class DocumentTests(unittest.TestCase):
 class SkillPersistenceTests(unittest.TestCase):
     def test_disabled_skill_survives_registry_restart(self):
         with tempfile.TemporaryDirectory() as root:
-            database = Database(str(Path(root) / "jarvis.sqlite3"))
+            database = Database(str(Path(root) / "jarvis.sqlite3"), TEST_DATABASE_KEY)
             first = ToolRegistry()
             first.register(ToolDefinition(
                 "example_skill",
