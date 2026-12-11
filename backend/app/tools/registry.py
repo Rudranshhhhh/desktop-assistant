@@ -48,6 +48,15 @@ class ToolRegistry:
     def enabled(self, name: str) -> bool:
         return name in self._tools and name not in self._disabled
 
+    def disabled_names(self) -> set[str]:
+        return set(self._disabled)
+
+    def validate_arguments(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        tool = self._tools.get(name)
+        if tool is None or not self.enabled(name):
+            raise ValueError(f"Unknown or disabled tool: {name}")
+        return tool.args_model.model_validate(arguments).model_dump()
+
     def set_enabled(self, name: str, enabled: bool) -> bool:
         if name not in self._tools:
             return False

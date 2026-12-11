@@ -11,6 +11,15 @@ class Settings(BaseSettings):
     jarvis_approved_dirs: str = ""
     max_tool_iterations: int = 5
     jarvis_state_reset_seconds: float = 4.0
+    max_document_bytes: int = 10_000_000
+    max_document_characters: int = 120_000
+    groq_transcription_model: str = "whisper-large-v3-turbo"
+    voice_max_recording_seconds: int = 60
+    voice_max_upload_bytes: int = 10_000_000
+    voice_language: str = ""
+    voice_tts_voice: str = "en-US-AriaNeural"
+    voice_tts_rate: str = "+0%"
+    voice_tts_volume: str = "+0%"
 
     model_config = SettingsConfigDict(
         env_file=".env",

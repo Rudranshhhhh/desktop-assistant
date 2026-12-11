@@ -14,12 +14,16 @@ def build_definitions(settings: Settings) -> list[ToolDefinition]:
     async def read_document(args: ReadDocumentArgs) -> dict:
         try:
             path = ensure_approved_path(args.path, settings.jarvis_approved_dirs)
-            text = extract_text(str(path))
+            text = extract_text(
+                str(path),
+                max_characters=settings.max_document_characters,
+                max_bytes=settings.max_document_bytes,
+            )
             return {
                 "success": True,
                 "path": str(path),
                 "characters": len(text),
-                "chunks": chunks(text)[:10],
+                "chunks": chunks(text)[:8],
             }
         except (OSError, ValueError, RuntimeError) as exc:
             return {"success": False, "error": str(exc)}

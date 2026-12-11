@@ -51,7 +51,9 @@ CREATE TABLE IF NOT EXISTS pending_actions (
     id TEXT PRIMARY KEY,
     conversation_id TEXT,
     tool TEXT NOT NULL,
+    call_id TEXT NOT NULL DEFAULT '',
     arguments TEXT NOT NULL,
+    tool_calls TEXT NOT NULL DEFAULT '[]',
     context TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'rejected', 'expired')),
     expires_at TEXT NOT NULL,
@@ -83,6 +85,10 @@ class Database:
                 connection.execute(
                     "ALTER TABLE pending_actions ADD COLUMN context TEXT NOT NULL DEFAULT '[]'"
                 )
+            if "call_id" not in columns:
+                connection.execute("ALTER TABLE pending_actions ADD COLUMN call_id TEXT NOT NULL DEFAULT ''")
+            if "tool_calls" not in columns:
+                connection.execute("ALTER TABLE pending_actions ADD COLUMN tool_calls TEXT NOT NULL DEFAULT '[]'")
             connection.commit()
 
     def execute(self, query: str, parameters: tuple[Any, ...] = ()) -> int:

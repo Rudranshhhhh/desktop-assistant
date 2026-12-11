@@ -1,12 +1,15 @@
-const { app, BrowserWindow, globalShortcut, ipcMain, Tray, Menu, nativeImage } = require("electron");
+const { app, BrowserWindow, globalShortcut, ipcMain, Tray, Menu, nativeImage, dialog } = require("electron");
 const { spawn } = require("child_process");
+const { randomUUID } = require("crypto");
 const path = require("path");
 
 let mainWindow;
 let companionWindow;
 let tray;
 let backendProcess;
+let pushToTalkActive = false;
 const backendUrl = "http://127.0.0.1:8765";
+const isDevelopment = !app.isPackaged && process.env.JARVIS_PRODUCTION !== "1";
 
 async function backendIsHealthy() {
   try {
@@ -21,17 +24,29 @@ async function ensureBackend() {
   if (await backendIsHealthy()) return;
   const root = path.resolve(__dirname, "..", "..");
   const python = path.join(root, "backend", ".venv", "Scripts", "python.exe");
-  backendProcess = spawn(
+  try {
+    backendProcess = spawn(
     python,
     ["-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8765"],
     { cwd: path.join(root, "backend"), windowsHide: true, stdio: "ignore" }
-  );
+    );
+  } catch (error) {
+    throw new Error(`Could not start the Python backend: ${error.message}`);
+  }
+  const startupError = new Promise((_, reject) => {
+    backendProcess.once("error", (error) => reject(new Error(`Could not start Python: ${error.message}`)));
+  });
   backendProcess.on("exit", () => { backendProcess = undefined; });
   for (let attempt = 0; attempt < 30; attempt += 1) {
     if (await backendIsHealthy()) return;
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    await Promise.race([startupError, new Promise((resolve) => setTimeout(resolve, 250))]);
   }
   throw new Error("JARVIS backend did not become healthy.");
+}
+
+function loadFrontend(window, hash = "") {
+  if (isDevelopment) return window.loadURL(`http://127.0.0.1:5173/${hash}`);
+  return window.loadFile(path.join(__dirname, "..", "dist", "index.html"), { hash });
 }
 
 function createMainWindow() {
@@ -49,7 +64,7 @@ function createMainWindow() {
     },
   });
 
-  mainWindow.loadURL("http://127.0.0.1:5173");
+  loadFrontend(mainWindow);
 }
 
 function createCompanionWindow() {
@@ -73,7 +88,7 @@ function createCompanionWindow() {
     },
   });
 
-  companionWindow.loadURL("http://127.0.0.1:5173/#/companion");
+  loadFrontend(companionWindow, "/companion");
   companionWindow.setAlwaysOnTop(true, "floating");
   companionWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
 
@@ -87,10 +102,13 @@ function createCompanionWindow() {
 
 app.whenReady().then(() => {
   ensureBackend()
-    .catch((error) => console.error(error.message))
-    .finally(() => {
+    .then(() => {
       createMainWindow();
       createCompanionWindow();
+    })
+    .catch((error) => {
+      dialog.showErrorBox("JARVIS backend unavailable", `${error.message}\n\nCheck backend/.venv and backend/.env.`);
+      app.quit();
     });
 
   tray = new Tray(nativeImage.createEmpty());
@@ -110,6 +128,15 @@ app.whenReady().then(() => {
     if (!companionWindow || companionWindow.isDestroyed()) return;
     if (companionWindow.isVisible()) companionWindow.hide();
     else companionWindow.show();
+  });
+
+  globalShortcut.register("CommandOrControl+Shift+M", () => {
+    pushToTalkActive = !pushToTalkActive;
+    for (const window of [mainWindow, companionWindow]) {
+      if (window && !window.isDestroyed()) {
+        window.webContents.send("jarvis:push-to-talk", { active: pushToTalkActive });
+      }
+    }
   });
 
   globalShortcut.register("CommandOrControl+Shift+J", () => {
@@ -152,6 +179,7 @@ ipcMain.handle("jarvis:chat", async (_event, messages, conversationId) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ messages, conversation_id: conversationId }),
     });
+
     const payload = await response.json();
     if (!response.ok) {
       throw new Error(payload.detail || "The backend could not process the message.");
@@ -163,14 +191,58 @@ ipcMain.handle("jarvis:chat", async (_event, messages, conversationId) => {
 });
 
 async function backendRequest(path, options = {}) {
+  const headers = options.body instanceof FormData
+    ? {}
+    : { "Content-Type": "application/json" };
   const response = await fetch(`http://127.0.0.1:8765${path}`, {
-    headers: { "Content-Type": "application/json" },
+    headers,
     ...options,
   });
   const payload = await response.json();
   if (!response.ok) throw new Error(payload.detail || "Backend request failed.");
   return payload;
 }
+
+ipcMain.handle("jarvis:voice-chat", async (_event, audio, contentType, conversationId, sessionId) => {
+  try {
+    const form = new FormData();
+    form.append("session_id", sessionId || randomUUID());
+    if (conversationId) form.append("conversation_id", conversationId);
+    form.append("audio", new Blob([audio], { type: contentType }), "recording.webm");
+    const response = await fetch(`${backendUrl}/api/voice/chat`, { method: "POST", body: form });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.detail || "Voice request failed.");
+    return payload;
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : "Unable to process voice input." };
+  }
+});
+
+ipcMain.handle("jarvis:voice-session", () => backendRequest("/api/voice/sessions", { method: "POST" }));
+ipcMain.handle("jarvis:voice-cancel", (_event, id) => backendRequest(`/api/voice/sessions/${id}`, { method: "DELETE" }));
+ipcMain.handle("jarvis:voice-speak", (_event, text) => {
+  const form = new FormData();
+  form.append("text", text);
+  return backendRequest("/api/voice/speak", { method: "POST", body: form });
+});
+ipcMain.handle("jarvis:voice-playback-start", () => backendRequest("/api/voice/playback/start", { method: "POST" }));
+ipcMain.handle("jarvis:voice-playback-complete", (_event, id) => backendRequest(`/api/voice/playback/${id}/complete`, { method: "POST" }));
+ipcMain.handle("jarvis:voice-playback-cancel", (_event, id) => backendRequest(`/api/voice/playback/${id}/cancel`, { method: "POST" }));
+ipcMain.handle("jarvis:voice-settings", () => backendRequest("/api/settings"));
+ipcMain.handle("jarvis:update-voice-settings", (_event, settings) => backendRequest("/api/voice/settings", {
+  method: "PUT",
+  body: JSON.stringify(settings),
+}));
+ipcMain.handle("jarvis:microphones", async () => {
+  try {
+    const devices = await mainWindow.webContents.executeJavaScript(
+      "navigator.mediaDevices.enumerateDevices().then(items => items.filter(item => item.kind === 'audioinput').map(item => ({id:item.deviceId, label:item.label || 'Microphone'})))"
+    );
+    return devices;
+  } catch {
+    return [];
+  }
+});
 
 ipcMain.handle("jarvis:conversations", () => backendRequest("/api/conversations"));
 ipcMain.handle("jarvis:create-conversation", () => backendRequest("/api/conversations", { method: "POST" }));

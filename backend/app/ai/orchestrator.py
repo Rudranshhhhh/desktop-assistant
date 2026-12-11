@@ -1,5 +1,4 @@
 import json
-import uuid
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,6 +14,7 @@ class OrchestrationResult:
     events: list[dict[str, Any]]
     confirmation_required: dict[str, Any] | None = None
     pending_context: list[dict[str, Any]] | None = None
+    pending_tool_calls: list[dict[str, Any]] | None = None
 
 
 class Orchestrator:
@@ -33,8 +33,6 @@ class Orchestrator:
     async def run(
         self,
         messages: list[dict[str, str]],
-        *,
-        confirmed_tool_call_id: str | None = None,
     ) -> OrchestrationResult:
         conversation: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -53,8 +51,10 @@ class Orchestrator:
                     raise GroqClientError("Groq returned no final response.")
                 return OrchestrationResult(content.strip(), events)
 
+            parsed_calls = []
+            confirmation_call = None
             for call in tool_calls:
-                call_id = call.get("id") or str(uuid.uuid4())
+                call_id = call.get("id")
                 function = call.get("function", {})
                 name = function.get("name")
                 try:
@@ -62,28 +62,39 @@ class Orchestrator:
                 except (TypeError, json.JSONDecodeError):
                     arguments = None
                 tool = self.registry.get(name) if isinstance(name, str) else None
+                if not isinstance(call_id, str) or not call_id.strip():
+                    result = {"success": False, "error": "Tool call is missing its provider call ID."}
+                    parsed_calls.append({"id": "", "tool": name or "", "arguments": {}, "precomputed": result})
+                    continue
                 if tool is None:
                     result = {"success": False, "error": "Unknown or malformed tool call."}
                 elif not isinstance(arguments, dict):
                     result = {"success": False, "error": "Tool arguments must be a JSON object."}
                 else:
-                    decision = self.permissions.check(
-                        tool.permission,
-                        confirmed=confirmed_tool_call_id == call_id,
-                    )
-                    if decision is PermissionDecision.CONFIRMATION_REQUIRED:
-                        return OrchestrationResult(
-                            "This action needs your confirmation before I can continue.",
-                            events,
-                            {
-                                "id": call_id,
-                                "tool": name,
-                                "arguments": arguments,
-                                "description": tool.description,
-                            },
-                            conversation,
-                        )
-                    result = await self.registry.execute(name, arguments)
+                    try:
+                        arguments = self.registry.validate_arguments(name, arguments)
+                    except (TypeError, ValueError):
+                        result = {"success": False, "error": "Tool arguments failed validation."}
+                        parsed_calls.append({"id": call_id, "tool": name, "arguments": {}, "precomputed": result})
+                        continue
+                    parsed_calls.append({"id": call_id, "tool": name, "arguments": arguments})
+                    if self.permissions.check(tool.permission) is PermissionDecision.CONFIRMATION_REQUIRED:
+                        confirmation_call = (call_id, name, arguments, tool)
+                    continue
+                parsed_calls.append({"id": call_id, "tool": name, "arguments": arguments, "precomputed": result})
+            if confirmation_call:
+                call_id, name, arguments, tool = confirmation_call
+                return OrchestrationResult(
+                    "This action needs your confirmation before I can continue.",
+                    events,
+                    {"id": call_id, "tool": name, "arguments": arguments, "description": tool.description},
+                    conversation,
+                    parsed_calls,
+                )
+            for call in parsed_calls:
+                name = call["tool"]
+                call_id = call["id"]
+                result = call.get("precomputed") or await self.registry.execute(name, call["arguments"])
                 events.append({"tool": name, "call_id": call_id, "result": result})
                 conversation.append(
                     {"role": "tool", "tool_call_id": call_id, "content": json.dumps(result)}
@@ -93,3 +104,31 @@ class Orchestrator:
             "I stopped because the task exceeded the safe tool-call limit.",
             events,
         )
+
+    async def resume_pending(
+        self,
+        context: list[dict[str, Any]],
+        tool_calls: list[dict[str, Any]],
+        approved_call_id: str,
+    ) -> OrchestrationResult:
+        selected = next((call for call in tool_calls if call["id"] == approved_call_id), None)
+        if not selected or not self.registry.enabled(selected["tool"]):
+            return OrchestrationResult("The approved tool is no longer available.", [],)
+        conversation = list(context)
+        events = []
+        for call in tool_calls:
+            if not self.registry.enabled(call["tool"]):
+                result = {"success": False, "error": f"Tool disabled: {call['tool']}"}
+            else:
+                result = await self.registry.execute(call["tool"], call["arguments"])
+            events.append({"tool": call["tool"], "call_id": call["id"], "result": result})
+            conversation.append({
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": json.dumps(result),
+            })
+        response = await self.client.chat(conversation, self.registry.schemas())
+        content = response["message"].get("content")
+        if not isinstance(content, str) or not content.strip():
+            return OrchestrationResult("The action completed, but no final response was returned.", events)
+        return OrchestrationResult(content.strip(), events)

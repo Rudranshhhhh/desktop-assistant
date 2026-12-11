@@ -17,13 +17,15 @@ class ApprovalStore:
         tool: str,
         arguments: dict[str, Any],
         context: list[dict[str, Any]],
+        call_id: str = "",
+        tool_calls: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         action_id = str(uuid.uuid4())
         expires_at = (datetime.now(timezone.utc) + timedelta(seconds=self.ttl_seconds)).isoformat()
         self.database.execute(
-            "INSERT INTO pending_actions (id, conversation_id, tool, arguments, context, status, expires_at) "
-            "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
-            (action_id, conversation_id, tool, json.dumps(arguments), json.dumps(context), expires_at),
+            "INSERT INTO pending_actions (id, conversation_id, tool, call_id, arguments, tool_calls, context, status, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+            (action_id, conversation_id, tool, call_id, json.dumps(arguments), json.dumps(tool_calls or []), json.dumps(context), expires_at),
         )
         return self.get(action_id)
 
@@ -42,6 +44,7 @@ class ApprovalStore:
             )
             action["status"] = "expired"
         action["arguments"] = json.loads(action["arguments"])
+        action["tool_calls"] = json.loads(action["tool_calls"])
         action["context"] = json.loads(action["context"])
         return action
 

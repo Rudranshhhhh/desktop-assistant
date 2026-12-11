@@ -70,8 +70,39 @@ The dashboard navigation is functional: Chat supports persisted conversation
 history with new/rename/delete controls; Memory supports search, edit, and
 delete; Skills supports enabling/disabling registered tools; Activity shows
 persisted tool results; and Settings shows the configured model/API-key state
-and saves approved directories. Wake-word and microphone controls remain
-placeholders until voice work begins.
+and saves approved directories. Microphone controls are available in Chat and
+voice configuration is available in Settings; wake-word activation remains
+unavailable until a validated local model is installed.
+
+### Voice interaction
+
+Voice input is available from the Chat microphone button or the global
+`Ctrl+Shift+M` toggle shortcut. Audio is recorded locally by Electron using the
+browser microphone permission, sent only after recording stops to the local
+FastAPI backend, and transcribed with Groq Whisper. The recognized text is sent
+through the same chat/orchestrator/conversation/approval pipeline as typed
+messages. Voice output uses Edge TTS and is played in memory; generated audio
+is not persisted.
+
+Install the backend dependencies after pulling the voice changes:
+
+```powershell
+cd backend
+pip install -r requirements.txt
+```
+
+Voice configuration is available under Settings. `GROQ_TRANSCRIPTION_MODEL`,
+`VOICE_MAX_RECORDING_SECONDS`, `VOICE_MAX_UPLOAD_BYTES`, `VOICE_LANGUAGE`,
+`VOICE_TTS_VOICE`, `VOICE_TTS_RATE`, and `VOICE_TTS_VOLUME` can be set in
+`backend/.env`. Voice preferences changed in the UI are stored in SQLite.
+Voice input is disabled by default only when explicitly disabled in Settings;
+voice output and wake-word detection can be toggled independently.
+
+Wake-word detection is intentionally reported as unavailable. No validated
+local model for the exact “Hey JARVIS” phrase is shipped, so the application
+does not pretend to provide continuous wake-word activation. This keeps
+continuous microphone audio local and avoids uploading audio before an
+intentional push-to-talk session.
 
 ## Persistence and document intelligence
 
@@ -100,15 +131,20 @@ changes its existing logo animation without creating a second assistant engine.
 
 When launched through Electron, the desktop app checks the backend health first
 and starts `backend/.venv/Scripts/python.exe` automatically when needed. A
-JARVIS tray menu provides `Open JARVIS` and `Quit`; quitting stops the backend
-process started by that Electron instance.
+JARVIS tray menu provides `Open JARVIS` and `Quit`; quitting stops only the
+backend process started by that Electron instance. Development loads Vite at
+`http://127.0.0.1:5173`; production loads the built `dist/index.html` with
+`npm run start:production`.
 
 ## Future milestones
 
-1. Add real-time companion state synchronization.
-2. Add backend lifecycle management and system tray integration.
-3. Add local wake-word detection using openWakeWord.
-4. Add speech capture, transcription and TTS.
+1. Add local wake-word detection using openWakeWord.
+2. Add speech capture, transcription and TTS.
+
+The Electron packaging configuration is present in `desktop/package.json`, but
+the Python backend is intentionally not bundled yet. A deployment build must
+ship Python, the backend virtual environment/dependencies, and `backend/.env`
+through a separate installer or deployment step.
 
 ## Safety defaults
 

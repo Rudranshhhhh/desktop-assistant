@@ -17,6 +17,24 @@ class ApprovalTests(unittest.TestCase):
             self.assertTrue(store.finish(rejected["id"], "rejected"))
             self.assertFalse(store.claim(rejected["id"]))
 
+    def test_expired_approval_cannot_be_claimed(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = ApprovalStore(Database(str(Path(root) / "db.sqlite3")), ttl_seconds=-1)
+            action = store.create(None, "example", {}, [], "provider-id", [])
+            self.assertEqual(store.get(action["id"])["status"], "expired")
+            self.assertFalse(store.claim(action["id"]))
+
+    def test_approval_success_status_and_rejection_status_are_distinct(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = ApprovalStore(Database(str(Path(root) / "db.sqlite3")))
+            approved = store.create(None, "open_application", {"name": "code"}, [])
+            self.assertTrue(store.claim(approved["id"]))
+            self.assertEqual(store.get(approved["id"])["status"], "approved")
+
+            rejected = store.create(None, "open_application", {"name": "code"}, [])
+            self.assertTrue(store.finish(rejected["id"], "rejected"))
+            self.assertEqual(store.get(rejected["id"])["status"], "rejected")
+
 
 if __name__ == "__main__":
     unittest.main()
