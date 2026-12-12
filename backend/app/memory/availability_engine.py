@@ -22,8 +22,18 @@ class AvailabilityEngine:
                 day, time.fromisoformat(settings["work_end"])
             )
         else:
-            start_naive = datetime.combine(day, time.min)
-            end_naive = datetime.combine(day + timedelta(days=1), time.min)
+            start_naive = datetime.combine(
+                day,
+                time.fromisoformat(
+                    settings.get("default_planning_start", "09:00")
+                ),
+            )
+            end_naive = datetime.combine(
+                day,
+                time.fromisoformat(
+                    settings.get("default_planning_end", "21:00")
+                ),
+            )
         start = _localize(start_naive, zone)
         end = _localize(end_naive, zone)
         if start is None or end is None or end <= start:
@@ -36,10 +46,19 @@ class AvailabilityEngine:
         events: list[dict[str, Any]],
         timezone_name: str,
         preferences: dict[str, Any] | None = None,
+        now: datetime | None = None,
     ) -> dict[str, Any]:
         settings = preferences or {}
         zone = ZoneInfo(timezone_name)
         start, end = self.day_bounds(day, timezone_name, settings)
+        reference_time = now or datetime.now(timezone.utc)
+        if reference_time.tzinfo is None or reference_time.utcoffset() is None:
+            raise ValueError("Availability calculations require an aware current time.")
+        local_today = reference_time.astimezone(zone).date()
+        if day < local_today:
+            start = end
+        elif day == local_today:
+            start = min(end, max(start, reference_time.astimezone(timezone.utc)))
         working_days = settings.get("working_days")
         outside_workdays = working_days is not None and day.weekday() not in working_days
 
@@ -117,6 +136,7 @@ class AvailabilityEngine:
         events_by_date: dict[date, list[dict[str, Any]]],
         timezone_name: str,
         preferences: dict[str, Any] | None = None,
+        now: datetime | None = None,
     ) -> dict[str, Any] | None:
         day = start_date
         required = timedelta(minutes=duration_minutes)
@@ -126,6 +146,7 @@ class AvailabilityEngine:
                 events_by_date.get(day, []),
                 timezone_name,
                 preferences,
+                now,
             )
             for window in result["free_windows"]:
                 window_start_local = datetime.fromisoformat(window["start"])
@@ -157,6 +178,9 @@ class AvailabilityEngine:
         non_workday: bool,
         busy_events: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        work_hours_configured = bool(
+            preferences.get("work_start") and preferences.get("work_end")
+        )
         free_windows = [
             {
                 "start": window_start.astimezone(zone).isoformat(),
@@ -175,7 +199,12 @@ class AvailabilityEngine:
             "timezone": zone.key,
             "window_start": start.astimezone(zone).isoformat(),
             "window_end": end.astimezone(zone).isoformat(),
-            "working_hours_configured": bool(preferences.get("work_start")),
+            "working_hours_configured": work_hours_configured,
+            "availability_window_source": (
+                "configured_work_hours"
+                if work_hours_configured
+                else "default_planning_window"
+            ),
             "is_working_day": not non_workday,
             "free_windows": free_windows,
             "busy_events": busy_events or [],

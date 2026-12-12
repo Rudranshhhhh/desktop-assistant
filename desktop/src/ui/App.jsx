@@ -11,6 +11,7 @@ const nav = [
   ["Activity", History],
   ["Settings", Settings],
 ];
+const weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 
 function getSystemTimezone() {
   return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
@@ -51,6 +52,7 @@ function SectionHeading({ title, description, action }) {
 
 export default function App() {
   const [backend, setBackend] = useState("Checking...");
+  const [resourceStates, setResourceStates] = useState({});
   const [activePage, setActivePage] = useState("Overview");
   const [assistantState, setAssistantState] = useState("IDLE");
   const [message, setMessage] = useState("");
@@ -106,8 +108,6 @@ export default function App() {
     planning_daily_limit_minutes: 240,
     breaks: [],
   }));
-  const [breakStart, setBreakStart] = useState("");
-  const [breakDuration, setBreakDuration] = useState("");
   const [scheduleSaved, setScheduleSaved] = useState(false);
   const [timetables, setTimetables] = useState([]);
   const [timetableDrafts, setTimetableDrafts] = useState({});
@@ -146,53 +146,84 @@ export default function App() {
   const pushToTalkActiveRef = useRef(false);
   const confirmationVoiceRef = useRef(false);
 
+  const loadResource = (key, request, apply, errorMessage, onError = null) => {
+    setResourceStates((current) => ({
+      ...current,
+      [key]: { status: "loading", error: "" },
+    }));
+    return Promise.resolve()
+      .then(request)
+      .then(async (value) => {
+        if (value === undefined) throw new Error("No response");
+        await apply(value);
+        setResourceStates((current) => ({
+          ...current,
+          [key]: { status: "ready", error: "" },
+        }));
+      })
+      .catch(() => {
+        setResourceStates((current) => ({
+          ...current,
+          [key]: { status: "error", error: errorMessage },
+        }));
+        onError?.();
+      });
+  };
   const refresh = () => {
-    window.jarvis?.conversations().then(setConversations).catch(() => {});
-    window.jarvis?.memories(showArchivedMemories).then(setMemories).catch(() => {});
-    window.jarvis?.memoryDashboard().then(setMemoryDashboard).catch(() => {});
-    window.jarvis?.pendingMemories().then(setPendingMemories).catch(() => {});
-    window.jarvis?.prioritizedTasks().then(setTasks).catch(() => {});
-    window.jarvis?.tasks().then(setAllTasks).catch(() => {});
-    window.jarvis?.projects().then(async (items) => {
+    loadResource("conversations", () => window.jarvis?.conversations(), setConversations, "Conversation history could not be loaded.");
+    loadResource("memories", () => window.jarvis?.memories(showArchivedMemories), setMemories, "Memories could not be loaded.");
+    loadResource("memoryDashboard", () => window.jarvis?.memoryDashboard(), setMemoryDashboard, "Memory summaries could not be loaded.");
+    loadResource("pendingMemories", () => window.jarvis?.pendingMemories(), setPendingMemories, "Pending memory suggestions could not be loaded.");
+    loadResource(
+      "tasks",
+      async () => Promise.all([window.jarvis?.prioritizedTasks(), window.jarvis?.tasks()]),
+      ([prioritized, all]) => {
+        if (prioritized === undefined || all === undefined) throw new Error("No task response");
+        setTasks(prioritized);
+        setAllTasks(all);
+      },
+      "Tasks could not be loaded.",
+    );
+    loadResource("projects", () => window.jarvis?.projects(), async (items) => {
       setProjects(items);
-      try {
-        const summaries = await Promise.all(items.map((item) => window.jarvis.projectSummary(item.id)));
-        setProjectSummaries(summaries.filter(Boolean));
-        setProjectSummaryError("");
-      } catch (requestError) {
-        setProjectSummaryError(requestError instanceof Error ? requestError.message : "Project summaries could not be loaded.");
-      }
-    }).catch((requestError) => {
-      setProjectSummaryError(requestError instanceof Error ? requestError.message : "Projects could not be loaded.");
-    });
-    window.jarvis?.events().then(setEvents).catch(() => {});
+      await loadResource(
+        "projectSummaries",
+        () => Promise.all(items.map((item) => window.jarvis?.projectSummary(item.id))),
+        (summaries) => {
+          setProjectSummaries(summaries.filter(Boolean));
+          setProjectSummaryError("");
+        },
+        "Project summaries could not be loaded.",
+        () => setProjectSummaryError("Project summaries could not be loaded. Check the JARVIS connection and retry."),
+      );
+    }, "Projects could not be loaded.", () => setProjectSummaryError("Projects could not be loaded. Check the JARVIS connection and retry."));
+    loadResource("events", () => window.jarvis?.events(), setEvents, "Events could not be loaded.");
     const timezone = getSystemTimezone();
-    window.jarvis?.schedulePreferences().then((saved) => {
+    loadResource("schedulePreferences", () => window.jarvis?.schedulePreferences(), (saved) => {
       if (saved) {
         setSchedulePreferences(saved);
-        setBreakStart(saved.breaks?.[0]?.start_time || "");
-        setBreakDuration(saved.breaks?.[0]?.duration_minutes?.toString() || "");
       }
       else setSchedulePreferences((current) => ({ ...current, timezone }));
-    }).catch(() => {});
-    window.jarvis?.availability(localDateInTimezone(timezone), timezone)
-      .then((result) => { setAvailability(result); setAvailabilityError(""); })
-      .catch((requestError) => {
-        setAvailability(null);
-        setAvailabilityError(requestError instanceof Error ? requestError.message : "Availability could not be calculated.");
-      });
-    window.jarvis?.planForDate("day", localDateInTimezone(timezone))
-      .then((saved) => setPlan((current) => current || saved)).catch(() => {});
-    window.jarvis?.reminders().then(setReminders).catch(() => {});
-    window.jarvis?.reminderStatus().then(setReminderStatus).catch(() => {});
-    window.jarvis?.reminderSettings()
-      .then((result) => setRemindersEnabled(result.enabled))
-      .catch(() => {});
-    window.jarvis?.timetables().then(setTimetables).catch(() => {});
-    window.jarvis?.activity().then((items) => setActivity(items.map((item) => ({
+    }, "Availability preferences could not be loaded.");
+    loadResource(
+      "availability",
+      () => window.jarvis?.availability(localDateInTimezone(timezone), timezone),
+      (result) => { setAvailability(result); setAvailabilityError(""); },
+      "Availability could not be calculated.",
+      () => setAvailabilityError("Availability could not be calculated. Check the JARVIS connection and retry."),
+    );
+    loadResource("plan", () => window.jarvis?.planForDate("day", localDateInTimezone(timezone)), (saved) => {
+      if (saved) setPlan((current) => current || saved);
+    }, "The saved plan could not be loaded.");
+    loadResource("reminders", () => window.jarvis?.reminders(), setReminders, "Reminders could not be loaded.");
+    loadResource("reminderStatus", () => window.jarvis?.reminderStatus(), setReminderStatus, "Reminder status could not be loaded.");
+    loadResource("reminderSettings", () => window.jarvis?.reminderSettings(), (result) => setRemindersEnabled(result.enabled), "Reminder settings could not be loaded.");
+    loadResource("timetables", () => window.jarvis?.timetables(), setTimetables, "Timetables could not be loaded.");
+    loadResource("activity", () => window.jarvis?.activity(), (items) => setActivity(items.map((item) => ({
       tool: item.tool, call_id: item.call_id, result: JSON.parse(item.result), timestamp: item.created_at,
-    })))).catch(() => {});
-    window.jarvis?.skills().then(setSkills).catch(() => {});
+    }))), "Activity could not be loaded.");
+    loadResource("skills", () => window.jarvis?.skills(), setSkills, "Skills could not be loaded.");
+    loadResource("settings", () => window.jarvis?.settings(), setSettings, "Settings could not be loaded.");
   };
   const runSafely = async (operation, fallback = "The request failed.") => {
     try {
@@ -208,7 +239,6 @@ export default function App() {
       .then((result) => setBackend(result.status === "ok" ? "Connected" : "Offline"))
       .catch(() => setBackend("Offline"));
     refresh();
-    window.jarvis?.settings().then(setSettings).catch(() => {});
     const timer = setInterval(() => {
       window.jarvis?.assistantState().then((result) => setAssistantState(result.state)).catch(() => {});
     }, 1000);
@@ -668,13 +698,6 @@ export default function App() {
 
   const saveSchedulePreferences = async (event) => {
     event.preventDefault();
-    const activeBreak = breakStart && breakDuration
-      ? [{
-        days: schedulePreferences.breaks?.[0]?.days || [0, 1, 2, 3, 4, 5, 6],
-        start_time: breakStart,
-        duration_minutes: Number(breakDuration),
-      }]
-      : [];
     try {
       const saved = await window.jarvis?.updateSchedulePreferences({
         ...schedulePreferences,
@@ -683,7 +706,11 @@ export default function App() {
         work_end: schedulePreferences.work_end || null,
         buffer_before_minutes: Number(schedulePreferences.buffer_before_minutes || 0),
         buffer_after_minutes: Number(schedulePreferences.buffer_after_minutes || 0),
-        breaks: activeBreak,
+        working_days: schedulePreferences.working_days,
+        breaks: (schedulePreferences.breaks || []).map((item) => ({
+          ...item,
+          duration_minutes: Number(item.duration_minutes),
+        })),
       });
       if (saved) {
         setSchedulePreferences(saved);
@@ -834,6 +861,10 @@ export default function App() {
   };
 
   const timezone = getSystemTimezone();
+  const loadFailures = Object.values(resourceStates)
+    .filter((item) => item.status === "error")
+    .map((item) => item.error);
+  const selectedWorkingDays = schedulePreferences.working_days ?? [0, 1, 2, 3, 4, 5, 6];
   const today = localDateInTimezone(timezone);
   const now = new Date();
   const activeTasks = tasks.filter((item) => !["completed", "cancelled"].includes(item.status));
@@ -842,6 +873,8 @@ export default function App() {
     .filter((item) => item.due_at && new Date(item.due_at) >= now)
     .sort((left, right) => new Date(left.due_at) - new Date(right.due_at))
     .slice(0, 4);
+  const tasksLoaded = resourceStates.tasks?.status === "ready";
+  const projectsLoaded = resourceStates.projects?.status === "ready";
   const dueToday = allTasks.filter((item) =>
     item.due_at
     && dateInTimezone(item.due_at, timezone) === today
@@ -872,34 +905,34 @@ export default function App() {
 
     <div className="overview-metrics">
       <div className="overview-metric"><small>Free time today</small><b>{availability ? `${Math.floor(availability.available_minutes / 60)}h ${availability.available_minutes % 60}m` : "Unavailable"}</b><span>{availability ? availability.timezone : availabilityError || "Waiting for schedule data"}</span></div>
-      <div className="overview-metric"><small>Overdue tasks</small><b>{overdueTasks.length}</b><span>{overdueTasks.length ? "Needs attention" : "No overdue active tasks"}</span></div>
-      <div className="overview-metric"><small>Tasks due today</small><b>{completedDueToday} / {dueToday.length}</b><span>{completedToday} completed today</span></div>
-      <div className="overview-metric"><small>Active projects</small><b>{projects.filter((item) => item.status === "active").length}</b><span>Tracked from project records</span></div>
+      <div className="overview-metric"><small>Overdue tasks</small><b>{tasksLoaded ? overdueTasks.length : "—"}</b><span>{tasksLoaded ? (overdueTasks.length ? "Needs attention" : "No overdue active tasks") : "Task data unavailable"}</span></div>
+      <div className="overview-metric"><small>Tasks due today</small><b>{tasksLoaded ? `${completedDueToday} / ${dueToday.length}` : "—"}</b><span>{tasksLoaded ? `${completedToday} completed today` : "Task data unavailable"}</span></div>
+      <div className="overview-metric"><small>Active projects</small><b>{projectsLoaded ? projects.filter((item) => item.status === "active").length : "—"}</b><span>{projectsLoaded ? "Tracked from project records" : "Project data unavailable"}</span></div>
     </div>
-    <div className="overview-progress"><div><span>Today's deadlines</span><b>{dueToday.length ? `${dailyProgress}%` : "No tasks due today"}</b></div><div className="progress-track"><span style={{ width: `${dailyProgress}%` }}/></div></div>
+    <div className="overview-progress"><div><span>Today's deadlines</span><b>{tasksLoaded ? (dueToday.length ? `${dailyProgress}%` : "No tasks due today") : "Unavailable"}</b></div><div className="progress-track"><span style={{ width: `${tasksLoaded ? dailyProgress : 0}%` }}/></div></div>
 
     <div className="overview-grid">
       <section className="overview-card">
         <h3>Today's agenda</h3>
         <p>Calendar commitments and approved task blocks.</p>
-        <div className="overview-list">{todayAgenda.slice(0, 5).map((item) => <div className="overview-row" key={`${item.id}-${item.start}`}><b>{new Date(item.start).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</b><span>{item.title}<small>{new Date(item.end).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</small></span></div>)}{todayAgenda.length === 0 && <span className="muted">No saved commitments for today.</span>}</div>
+        <div className="overview-list">{todayAgenda.slice(0, 5).map((item) => <div className="overview-row" key={`${item.id}-${item.start}`}><b>{new Date(item.start).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</b><span>{item.title}<small>{new Date(item.end).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</small></span></div>)}{resourceStates.availability?.status === "loading" && !availability && <span className="muted">Loading today’s commitments...</span>}{resourceStates.availability?.status === "ready" && todayAgenda.length === 0 && <span className="muted">No saved commitments for today.</span>}</div>
         <button className="small-button" onClick={() => setActivePage("Schedule")}>Open schedule</button>
       </section>
       <section className="overview-card">
         <h3>Urgent tasks</h3>
         <p>Ranked from saved priority, deadlines, effort, and dependencies.</p>
-        <div className="overview-list">{activeTasks.slice(0, 4).map((item) => <div className="overview-row" key={item.id}><span>{item.title}<small>{item.priority_level} priority{item.due_at ? ` · due ${new Date(item.due_at).toLocaleDateString()}` : " · no due date"}</small></span></div>)}{activeTasks.length === 0 && <span className="muted">No active tasks saved.</span>}</div>
+        <div className="overview-list">{activeTasks.slice(0, 4).map((item) => <div className="overview-row" key={item.id}><span>{item.title}<small>{item.priority_level} priority{item.due_at ? ` · due ${new Date(item.due_at).toLocaleDateString()}` : " · no due date"}</small></span></div>)}{resourceStates.tasks?.status === "loading" && <span className="muted">Loading tasks...</span>}{resourceStates.tasks?.status === "ready" && activeTasks.length === 0 && <span className="muted">No active tasks saved.</span>}</div>
         <button className="small-button" onClick={() => setActivePage("Schedule")}>Manage tasks</button>
       </section>
       <section className="overview-card">
         <h3>Upcoming deadlines</h3>
         <p>Active tasks with recorded due dates.</p>
-        <div className="overview-list">{upcomingDeadlines.map((item) => <div className="overview-row" key={item.id}><span>{item.title}<small>{new Date(item.due_at).toLocaleString()}</small></span></div>)}{upcomingDeadlines.length === 0 && <span className="muted">No upcoming task deadlines recorded.</span>}</div>
+        <div className="overview-list">{upcomingDeadlines.map((item) => <div className="overview-row" key={item.id}><span>{item.title}<small>{new Date(item.due_at).toLocaleString()}</small></span></div>)}{resourceStates.tasks?.status === "loading" && <span className="muted">Loading task deadlines...</span>}{tasksLoaded && upcomingDeadlines.length === 0 && <span className="muted">No upcoming task deadlines recorded.</span>}</div>
       </section>
       <section className="overview-card">
         <h3>Upcoming events</h3>
         <p>Saved timetable and calendar commitments.</p>
-        <div className="overview-list">{upcomingEvents.map((item) => <div className="overview-row" key={`${item.id}-${item.occurrence_date || item.start_datetime}`}><span>{item.title}<small>{new Date(item.start_datetime).toLocaleString()}</small></span></div>)}{upcomingEvents.length === 0 && <span className="muted">No upcoming events recorded.</span>}</div>
+        <div className="overview-list">{upcomingEvents.map((item) => <div className="overview-row" key={`${item.id}-${item.occurrence_date || item.start_datetime}`}><span>{item.title}<small>{new Date(item.start_datetime).toLocaleString()}</small></span></div>)}{resourceStates.events?.status === "loading" && <span className="muted">Loading upcoming events...</span>}{resourceStates.events?.status === "ready" && upcomingEvents.length === 0 && <span className="muted">No upcoming events recorded.</span>}</div>
       </section>
       <section className="overview-card">
         <h3>Active projects</h3>
@@ -907,7 +940,7 @@ export default function App() {
         <div className="overview-list">{activeProjects.map((item) => {
           const summary = projectSummaryById.get(item.id);
           return <div className="overview-row" key={item.id}><span>{item.name}<small>{summary?.progress_percent == null ? "No task progress data" : `${summary.progress_percent}% complete · ${summary.active_tasks.length} active task(s)`}{summary?.next_recommended_action ? ` · Next: ${summary.next_recommended_action.title}` : ""}</small></span></div>;
-        })}{activeProjects.length === 0 && <span className="muted">No active projects saved.</span>}</div>
+        })}{resourceStates.projects?.status === "loading" && <span className="muted">Loading projects...</span>}{resourceStates.projects?.status === "ready" && activeProjects.length === 0 && <span className="muted">No active projects saved.</span>}</div>
         {projectSummaryError && <span className="muted">{projectSummaryError}</span>}
         <button className="small-button" onClick={() => setActivePage("Schedule")}>View projects</button>
       </section>
@@ -934,7 +967,7 @@ export default function App() {
       <button type="button" disabled={approvalBusy} onClick={approveVoiceOrTextAction}>{approvalBusy ? "Processing..." : "Approve"}</button>
     </div>}
     <SectionHeading title="Saved conversations" description="Conversation history persists locally." action={<button className="small-button" onClick={async () => { const created = await window.jarvis?.createConversation?.(); if (created) { setConversationId(created.id); setMessages([]); refresh(); } }}>New</button>} />
-    <div className="activity-list">{conversations.map((conversation) => <div className="history-row" key={conversation.id}><button className="history-item" onClick={() => loadConversation(conversation.id)}>{conversation.title}</button><button className="icon-button" title="Rename" onClick={async () => { const title = window.prompt("Conversation name", conversation.title); if (title) { await window.jarvis?.renameConversation(conversation.id, title); refresh(); } }}><Pencil size={13}/></button><button className="icon-button danger" title="Delete" onClick={async () => { if (window.confirm("Delete this conversation?")) { await window.jarvis?.deleteConversation(conversation.id); if (conversation.id === conversationId) { setConversationId(null); setMessages([]); } refresh(); } }}><Trash2 size={13}/></button></div>)}{conversations.length === 0 && <span className="muted">No saved conversations yet.</span>}</div>
+    <div className="activity-list">{conversations.map((conversation) => <div className="history-row" key={conversation.id}><button className="history-item" onClick={() => loadConversation(conversation.id)}>{conversation.title}</button><button className="icon-button" title="Rename" onClick={async () => { const title = window.prompt("Conversation name", conversation.title); if (title) { await window.jarvis?.renameConversation(conversation.id, title); refresh(); } }}><Pencil size={13}/></button><button className="icon-button danger" title="Delete" onClick={async () => { if (window.confirm("Delete this conversation?")) { await window.jarvis?.deleteConversation(conversation.id); if (conversation.id === conversationId) { setConversationId(null); setMessages([]); } refresh(); } }}><Trash2 size={13}/></button></div>)}{resourceStates.conversations?.status === "loading" && <span className="muted">Loading conversations...</span>}{resourceStates.conversations?.status === "ready" && conversations.length === 0 && <span className="muted">No saved conversations yet.</span>}</div>
   </>;
 
   const filteredMemories = memories.filter((item) =>
@@ -942,16 +975,16 @@ export default function App() {
     && `${item.key} ${item.content} ${item.category}`.toLowerCase().includes(memoryQuery.toLowerCase())
   );
   const memory = <>
-    <SectionHeading title="Memory Explorer" description="Review what JARVIS remembers, why it is stored, and its source." action={<button className="small-button" onClick={async () => { const next = !showArchivedMemories; setShowArchivedMemories(next); window.jarvis?.memories(next).then(setMemories).catch(() => {}); }}>{showArchivedMemories ? "Hide archived" : "Show archived"}</button>} />
+    <SectionHeading title="Memory Explorer" description="Review what JARVIS remembers, why it is stored, and its source." action={<button className="small-button" onClick={() => { const next = !showArchivedMemories; setShowArchivedMemories(next); loadResource("memories", () => window.jarvis?.memories(next), setMemories, "Memories could not be loaded."); }}>{showArchivedMemories ? "Hide archived" : "Show archived"}</button>} />
     <div className="quick-grid">
-      <div className="quick-card"><b>{memoryDashboard?.total ?? memories.length}</b><span>Active memories</span></div>
+      <div className="quick-card"><b>{resourceStates.memoryDashboard?.status === "ready" ? memoryDashboard?.total ?? memories.length : "—"}</b><span>Active memories</span></div>
       {(memoryDashboard?.by_category || []).map((item) => <button className="quick-card" key={item.category} onClick={() => setMemoryCategory(memoryCategory === item.category ? "" : item.category)}><b>{item.count}</b><span>{item.category}</span></button>)}
       <button className="quick-card" onClick={() => setMemoryCategory("")}><b>All</b><span>Categories</span></button>
     </div>
     <div className="memory-grid">
-      <div className="settings-card"><h3>Recently added</h3>{(memoryDashboard?.recent || []).map((item) => <small key={item.id}>{item.title} · {item.created_at}</small>)}{!memoryDashboard?.recent?.length && <span className="muted">No recent memories.</span>}</div>
-      <div className="settings-card"><h3>Recently updated</h3>{(memoryDashboard?.recently_updated || []).map((item) => <small key={item.id}>{item.title} · {item.updated_at}</small>)}{!memoryDashboard?.recently_updated?.length && <span className="muted">No updates yet.</span>}</div>
-      <div className="settings-card"><h3>Expiring soon</h3>{(memoryDashboard?.expiring || []).map((item) => <small key={item.id}>{item.title} · expires {item.expires_at}</small>)}{!memoryDashboard?.expiring?.length && <span className="muted">No temporary memories expiring in seven days.</span>}</div>
+      <div className="settings-card"><h3>Recently added</h3>{(memoryDashboard?.recent || []).map((item) => <small key={item.id}>{item.title} · {item.created_at}</small>)}{resourceStates.memoryDashboard?.status === "loading" && <span className="muted">Loading memory summary...</span>}{resourceStates.memoryDashboard?.status === "ready" && !memoryDashboard?.recent?.length && <span className="muted">No recent memories.</span>}</div>
+      <div className="settings-card"><h3>Recently updated</h3>{(memoryDashboard?.recently_updated || []).map((item) => <small key={item.id}>{item.title} · {item.updated_at}</small>)}{resourceStates.memoryDashboard?.status === "loading" && <span className="muted">Loading memory summary...</span>}{resourceStates.memoryDashboard?.status === "ready" && !memoryDashboard?.recently_updated?.length && <span className="muted">No updates yet.</span>}</div>
+      <div className="settings-card"><h3>Expiring soon</h3>{(memoryDashboard?.expiring || []).map((item) => <small key={item.id}>{item.title} · expires {item.expires_at}</small>)}{resourceStates.memoryDashboard?.status === "loading" && <span className="muted">Loading memory summary...</span>}{resourceStates.memoryDashboard?.status === "ready" && !memoryDashboard?.expiring?.length && <span className="muted">No temporary memories expiring in seven days.</span>}</div>
     </div>
     <SectionHeading title="Pending confirmations" description="Sensitive, uncertain, or conflicting suggestions require your review." />
     <div className="memory-grid">{pendingMemories.map((item) => {
@@ -964,7 +997,7 @@ export default function App() {
         <small>Source: {draft.source_type}{draft.source_id ? ` · ${draft.source_id}` : ""}</small>
         <div><button className="small-button primary" onClick={() => reviewPendingMemory(item, true)}>Save / confirm</button><button className="icon-button danger" onClick={() => reviewPendingMemory(item, false)}>Reject</button></div>
       </div>;
-    })}{pendingMemories.length === 0 && <span className="muted">No memory suggestions need review.</span>}</div>
+    })}{resourceStates.pendingMemories?.status === "loading" && <span className="muted">Loading pending suggestions...</span>}{resourceStates.pendingMemories?.status === "ready" && pendingMemories.length === 0 && <span className="muted">No memory suggestions need review.</span>}</div>
     <SectionHeading title="Saved memories" description="Search, edit, archive, or delete individual records." />
     <div className="toolbar"><input value={memoryQuery} onChange={(event) => setMemoryQuery(event.target.value)} placeholder="Search memories..." /></div>
     <div className="memory-grid">{filteredMemories.map((item) => <div className="memory-card" key={item.id}>
@@ -976,7 +1009,7 @@ export default function App() {
         <button className="icon-button" onClick={async () => { if (await runSafely(() => window.jarvis?.archiveMemory(item.id, true))) refresh(); }}><Archive size={13}/> Archive</button>
         <button className="icon-button danger" onClick={async () => { if (await runSafely(() => window.jarvis?.deleteMemory(item.id))) refresh(); }}><Trash2 size={13}/> Delete</button>
       </div>
-    </div>)}{filteredMemories.length === 0 && <span className="muted">No matching memories.</span>}</div>
+    </div>)}{resourceStates.memories?.status === "loading" && <span className="muted">Loading memories...</span>}{resourceStates.memories?.status === "ready" && filteredMemories.length === 0 && <span className="muted">No matching memories.</span>}</div>
     {memoryHistory && <div className="settings-card"><h3>Change history: {memoryHistory.title}</h3>{memoryHistory.versions.map((version) => <div className="activity-item" key={version.id}><span><b>{version.change_reason}</b><small>{version.changed_at}</small><pre>{JSON.stringify(version.previous_value, null, 2)}</pre></span></div>)}{memoryHistory.versions.length === 0 && <span className="muted">No edits recorded.</span>}<button className="small-button" onClick={() => setMemoryHistory(null)}>Close history</button></div>}
     {editingMemory && <MemoryEditor memory={editingMemory} onClose={() => setEditingMemory(null)} onError={(message) => setError(message)} onSaved={() => { setEditingMemory(null); refresh(); }} />}
   </>;
@@ -987,14 +1020,28 @@ export default function App() {
     {availabilityError && <div className="chat-error">{availabilityError}</div>}
     <div className="settings-card">
       <h3>Available time today</h3>
-      {availability && <p className="muted">{availability.timezone} · {Math.floor(availability.available_minutes / 60)}h {availability.available_minutes % 60}m available{availability.working_hours_configured ? " within working hours" : " across the full local day"}</p>}
+      {availability && <p className="muted">{availability.timezone} · {Math.floor(availability.available_minutes / 60)}h {availability.available_minutes % 60}m available{availability.working_hours_configured ? " within configured work hours" : ` using fallback ${schedulePreferences.default_planning_start || "09:00"}–${schedulePreferences.default_planning_end || "21:00"}`}</p>}
       {availability?.free_windows.map((window) => <small key={window.start}>{new Date(window.start).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} – {new Date(window.end).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} · {window.duration_minutes} min</small>)}
+      {resourceStates.availability?.status === "loading" && !availability && <span className="muted">Calculating availability...</span>}
+      {resourceStates.availability?.status === "error" && availability && <span className="muted">Showing the last successful availability result; refresh failed.</span>}
       {availability && availability.free_windows.length === 0 && <span className="muted">No free windows in the configured period.</span>}
     </div>
     <form className="settings-card" onSubmit={saveSchedulePreferences}>
       <h3>Availability preferences</h3>
-      <p className="muted">Timezone follows Windows. Leave working hours blank to calculate availability across the full local day.</p>
+      <p className="muted">Timezone follows Windows. Until custom work hours are set, availability uses the default planning window below instead of the full day.</p>
       <label>System timezone<input value={getSystemTimezone()} readOnly /></label>
+      <label>Working days</label>
+      <div className="settings-row weekday-options">
+        {weekdays.map((day, index) => <label className="weekday-option" key={day}>
+          <input type="checkbox" checked={selectedWorkingDays.includes(index)} onChange={(event) => {
+            const nextDays = event.target.checked
+              ? [...selectedWorkingDays, index]
+              : selectedWorkingDays.filter((item) => item !== index);
+            setSchedulePreferences((current) => ({ ...current, working_days: nextDays.sort((left, right) => left - right) }));
+          }} />
+          {day}
+        </label>)}
+      </div>
       <div className="settings-row">
         <label>Work starts<input type="time" value={schedulePreferences.work_start || ""} onChange={(event) => setSchedulePreferences((current) => ({ ...current, work_start: event.target.value || null }))} /></label>
         <label>Work ends<input type="time" value={schedulePreferences.work_end || ""} onChange={(event) => setSchedulePreferences((current) => ({ ...current, work_end: event.target.value || null }))} /></label>
@@ -1011,10 +1058,40 @@ export default function App() {
         <label>Buffer between planned tasks (min)<input type="number" min="0" max="60" value={schedulePreferences.task_buffer_minutes ?? 10} onChange={(event) => setSchedulePreferences((current) => ({ ...current, task_buffer_minutes: Number(event.target.value) }))} /></label>
         <label>Daily task planning limit (min)<input type="number" min="30" max="720" value={schedulePreferences.planning_daily_limit_minutes ?? 240} onChange={(event) => setSchedulePreferences((current) => ({ ...current, planning_daily_limit_minutes: Number(event.target.value) }))} /></label>
       </div>
-      <div className="settings-row">
-        <label>Daily break starts<input type="time" value={breakStart} onChange={(event) => setBreakStart(event.target.value)} /></label>
-        <label>Break duration (min)<input type="number" min="1" max="240" value={breakDuration} onChange={(event) => setBreakDuration(event.target.value)} /></label>
-      </div>
+      <SectionHeading title="Breaks" description="Add as many recurring breaks as needed." />
+      {(schedulePreferences.breaks || []).map((item, breakIndex) => <div className="settings-card break-card" key={`break-${breakIndex}`}>
+        <div className="settings-row">
+          <label>Starts<input type="time" value={item.start_time} onChange={(event) => setSchedulePreferences((current) => ({
+            ...current,
+            breaks: current.breaks.map((breakItem, index) => index === breakIndex ? { ...breakItem, start_time: event.target.value } : breakItem),
+          }))} /></label>
+          <label>Duration (min)<input type="number" min="1" max="240" value={item.duration_minutes} onChange={(event) => setSchedulePreferences((current) => ({
+            ...current,
+            breaks: current.breaks.map((breakItem, index) => index === breakIndex ? { ...breakItem, duration_minutes: Number(event.target.value) } : breakItem),
+          }))} /></label>
+          <button type="button" className="icon-button danger" onClick={() => setSchedulePreferences((current) => ({
+            ...current,
+            breaks: current.breaks.filter((_, index) => index !== breakIndex),
+          }))}>Remove break</button>
+        </div>
+        <div className="settings-row weekday-options">
+          {weekdays.map((day, index) => <label className="weekday-option" key={day}>
+            <input type="checkbox" checked={(item.days || []).includes(index)} onChange={(event) => setSchedulePreferences((current) => ({
+              ...current,
+              breaks: current.breaks.map((breakItem, currentIndex) => currentIndex === breakIndex
+                ? { ...breakItem, days: event.target.checked
+                  ? [...(breakItem.days || []), index].sort((left, right) => left - right)
+                  : (breakItem.days || []).filter((dayIndex) => dayIndex !== index) }
+                : breakItem),
+            }))} />
+            {day}
+          </label>)}
+        </div>
+      </div>)}
+      <button type="button" className="small-button" onClick={() => setSchedulePreferences((current) => ({
+        ...current,
+        breaks: [...(current.breaks || []), { days: [0, 1, 2, 3, 4, 5, 6], start_time: "12:00", duration_minutes: 30 }],
+      }))}>Add break</button>
       <button className="small-button primary">{scheduleSaved ? "Saved" : "Save availability preferences"}</button>
     </form>
     <SectionHeading title="Planning" description="Plans are proposals; they do not reserve time until you approve them." />
@@ -1022,6 +1099,7 @@ export default function App() {
       <button className="small-button primary" disabled={planningBusy} onClick={() => generatePlan("day")}>{planningBusy ? "Planning..." : "Plan today"}</button>
       <button className="small-button" disabled={planningBusy} onClick={() => generatePlan("week")}>Plan next 7 days</button>
       {planError && <div className="chat-error">{planError}</div>}
+      {resourceStates.plan?.status === "loading" && !plan && <span className="muted">Loading saved plan...</span>}
       {plan && <div>
         <h3>{plan.plan_type === "week" ? "Weekly proposal" : "Daily proposal"} · {plan.start_date}{plan.end_date !== plan.start_date ? ` – ${plan.end_date}` : ""}</h3>
         <p className="muted">{plan.summary} · {plan.status}</p>
@@ -1063,7 +1141,7 @@ export default function App() {
         {item.status === "active" && <button className="icon-button" onClick={() => updateReminder("complete", item)}>Complete</button>}
         {item.status === "active" && <button className="icon-button danger" onClick={() => updateReminder("cancel", item)}>Cancel</button>}
       </div>;
-    })}{reminders.length === 0 && <span className="muted">No reminders saved.</span>}</div>
+    })}{resourceStates.reminders?.status === "loading" && <span className="muted">Loading reminders...</span>}{resourceStates.reminders?.status === "ready" && reminders.length === 0 && <span className="muted">No reminders saved.</span>}</div>
     <div className="settings-card">
       <h3>Import a timetable</h3><p className="muted">Supported: CSV, plain text, Markdown, and text-based PDF. Scanned PDFs and images are not supported.</p>
       <label>Timetable file<input type="file" accept=".csv,.txt,.md,.pdf" onChange={importTimetable} /></label>
@@ -1101,7 +1179,7 @@ export default function App() {
       {editingEvent?.recurrence_rule && <small className="muted">Only this occurrence will change; type and location remain unchanged.</small>}
       <div><button className="small-button primary">{editingEvent ? "Save event" : "Add event"}</button>{editingEvent && <button type="button" className="small-button" onClick={() => { setEditingEvent(null); setEventTitle(""); setEventStart(""); setEventEnd(""); setEventLocation(""); setEventType("event"); }}>Cancel edit</button>}</div>
     </form>
-    <div className="activity-list">{events.map((item) => <div className="activity-item" key={`${item.id}-${item.occurrence_date || item.start_datetime}`}><CalendarDays size={16}/><span><b>{item.title}</b><small>{new Date(item.start_datetime).toLocaleString()} · {item.location || item.event_type}{item.recurrence_rule ? ` · recurring${item.has_exception ? " · modified occurrence" : ""}` : ""}</small></span><button className="icon-button" onClick={() => editEvent(item)}>Edit</button>{item.recurrence_rule && <button className="icon-button" onClick={async () => { if (item.occurrence_date && window.confirm(`Skip "${item.title}" on ${item.occurrence_date}?`)) { const result = await runSafely(() => window.jarvis?.updateEventException(item.id, item.occurrence_date, { cancelled: true })); if (result) refresh(); } }}>Skip date</button>}{item.has_exception && <button className="icon-button" onClick={async () => { if (await runSafely(() => window.jarvis?.deleteEventException(item.id, item.occurrence_date))) refresh(); }}>Reset occurrence</button>}<button className="icon-button danger" onClick={async () => { if (window.confirm(`Archive ${item.recurrence_rule ? "the recurring series for" : ""} "${item.title}"?`) && await runSafely(() => window.jarvis?.archiveEvent(item.id))) refresh(); }}>Archive</button></div>)}{events.length === 0 && <span className="muted">No events saved.</span>}</div>
+    <div className="activity-list">{events.map((item) => <div className="activity-item" key={`${item.id}-${item.occurrence_date || item.start_datetime}`}><CalendarDays size={16}/><span><b>{item.title}</b><small>{new Date(item.start_datetime).toLocaleString()} · {item.location || item.event_type}{item.recurrence_rule ? ` · recurring${item.has_exception ? " · modified occurrence" : ""}` : ""}</small></span><button className="icon-button" onClick={() => editEvent(item)}>Edit</button>{item.recurrence_rule && <button className="icon-button" onClick={async () => { if (item.occurrence_date && window.confirm(`Skip "${item.title}" on ${item.occurrence_date}?`)) { const result = await runSafely(() => window.jarvis?.updateEventException(item.id, item.occurrence_date, { cancelled: true })); if (result) refresh(); } }}>Skip date</button>}{item.has_exception && <button className="icon-button" onClick={async () => { if (await runSafely(() => window.jarvis?.deleteEventException(item.id, item.occurrence_date))) refresh(); }}>Reset occurrence</button>}<button className="icon-button danger" onClick={async () => { if (window.confirm(`Archive ${item.recurrence_rule ? "the recurring series for" : ""} "${item.title}"?`) && await runSafely(() => window.jarvis?.archiveEvent(item.id))) refresh(); }}>Archive</button></div>)}{resourceStates.events?.status === "loading" && <span className="muted">Loading events...</span>}{resourceStates.events?.status === "ready" && events.length === 0 && <span className="muted">No events saved.</span>}</div>
     <SectionHeading title="Tasks and deadlines" description="Due dates are stored and compared deterministically." />
     <form className="settings-card" onSubmit={saveTask}>
       <h3>{editingTask ? "Edit task" : "Add task"}</h3>
@@ -1119,22 +1197,25 @@ export default function App() {
       </div>
       <div><button className="small-button primary">{editingTask ? "Save task" : "Add task"}</button>{editingTask && <button type="button" className="small-button" onClick={() => { setEditingTask(null); setTaskTitle(""); setTaskDue(""); setTaskDuration(""); setTaskActualDuration(""); setTaskPriority(3); setTaskStatus("not_started"); setTaskCategory("general"); setTaskProjectId(""); }}>Cancel edit</button>}</div>
     </form>
-    <div className="activity-list">{tasks.map((item) => <div className="activity-item" key={item.id}><span title={(item.priority_explanation || []).join(" ")}><b>{item.title}</b><small>{item.due_at ? new Date(item.due_at).toLocaleString() : "No due date"} · {item.status} · {item.priority_level} priority · score {item.priority_score}</small></span>{item.status !== "completed" && item.status !== "cancelled" && <button className="icon-button" onClick={async () => { if (await runSafely(() => window.jarvis?.completeTask(item.id))) refresh(); }}>Complete</button>}<button className="icon-button" onClick={() => editTask(item)}>Edit</button><button className="icon-button danger" onClick={async () => { if (window.confirm(`Permanently delete "${item.title}"? This cannot be undone.`) && await runSafely(() => window.jarvis?.deleteTask(item.id))) refresh(); }}>Delete</button></div>)}{tasks.length === 0 && <span className="muted">No tasks saved.</span>}</div>
+    <div className="activity-list">{tasks.map((item) => <div className="activity-item" key={item.id}><span title={(item.priority_explanation || []).join(" ")}><b>{item.title}</b><small>{item.due_at ? new Date(item.due_at).toLocaleString() : "No due date"} · {item.status} · {item.priority_level} priority · score {item.priority_score}</small></span>{item.status !== "completed" && item.status !== "cancelled" && <button className="icon-button" onClick={async () => { if (await runSafely(() => window.jarvis?.completeTask(item.id))) refresh(); }}>Complete</button>}<button className="icon-button" onClick={() => editTask(item)}>Edit</button><button className="icon-button danger" onClick={async () => { if (window.confirm(`Permanently delete "${item.title}"? This cannot be undone.`) && await runSafely(() => window.jarvis?.deleteTask(item.id))) refresh(); }}>Delete</button></div>)}{resourceStates.tasks?.status === "loading" && <span className="muted">Loading tasks...</span>}{resourceStates.tasks?.status === "ready" && tasks.length === 0 && <span className="muted">No tasks saved.</span>}</div>
     <SectionHeading title="Projects" description="Track active personal projects." />
     <form className="toolbar" onSubmit={saveProject}><input value={projectName} onChange={(event) => setProjectName(event.target.value)} placeholder="New project name" /><button className="small-button primary">Add project</button></form>
     {projectSummaryError && <div className="chat-error">{projectSummaryError}</div>}
     <div className="activity-list">{projects.map((item) => {
       const summary = projectSummaryById.get(item.id);
       return <div className="activity-item" key={item.id}><span><b>{item.name}</b><small>{item.status} · {summary?.progress_percent == null ? "No task progress data" : `${summary.progress_percent}% complete · ${summary.active_tasks.length} active · ${summary.completed_task_count} completed`}{summary?.project?.target_date ? ` · Target ${new Date(summary.project.target_date).toLocaleDateString()}` : ""}</small>{summary?.next_recommended_action && <small>Next: {summary.next_recommended_action.title}</small>}{summary?.upcoming_deadlines?.slice(0, 2).map((task) => <small key={task.id}>Deadline: {task.title} · {new Date(task.due_at).toLocaleString()}</small>)}</span><button className="icon-button" onClick={async () => { const name = window.prompt("Project name", item.name); if (name?.trim() && await runSafely(() => window.jarvis?.updateProject(item.id, { ...item, name: name.trim() }))) refresh(); }}>Edit</button><button className="icon-button danger" onClick={async () => { if (window.confirm(`Delete project "${item.name}"? Its tasks will be kept without a project.`) && await runSafely(() => window.jarvis?.deleteProject(item.id))) refresh(); }}>Delete</button></div>;
-    })}{projects.length === 0 && <span className="muted">No projects saved.</span>}</div>
+    })}{resourceStates.projects?.status === "loading" && <span className="muted">Loading projects...</span>}{resourceStates.projects?.status === "ready" && projects.length === 0 && <span className="muted">No projects saved.</span>}</div>
   </>;
 
-  const skillsPage = <><SectionHeading title="Skills" description="Control which registered tools JARVIS may use." /><div className="skill-list">{skills.map((skill) => <div className="skill-row" key={skill.name}><div><b>{skill.name}</b><small>{skill.description} · {skill.permission}</small></div><button className={`toggle ${skill.enabled ? "on" : ""}`} onClick={async () => { await window.jarvis?.updateSkill(skill.name, !skill.enabled); refresh(); }}>{skill.enabled ? "Enabled" : "Disabled"}</button></div>)}</div></>;
-  const activityPage = <><SectionHeading title="Activity" description="Persisted tool execution history." /><div className="activity-list">{activity.map((event, index) => <div className="activity-item" key={`${event.call_id}-${index}`}><span className={`dot ${event.result?.success ? "online" : ""}`}/><span><b>{event.tool}</b><small>{event.result?.success ? "Completed" : event.result?.error || "Failed"} · {event.timestamp}</small></span></div>)}{activity.length === 0 && <span className="muted">No activity yet.</span>}</div></>;
+  const skillsPage = <><SectionHeading title="Skills" description="Control which registered tools JARVIS may use." /><div className="skill-list">{skills.map((skill) => <div className="skill-row" key={skill.name}><div><b>{skill.name}</b><small>{skill.description} · {skill.permission}</small></div><button className={`toggle ${skill.enabled ? "on" : ""}`} onClick={async () => { await window.jarvis?.updateSkill(skill.name, !skill.enabled); refresh(); }}>{skill.enabled ? "Enabled" : "Disabled"}</button></div>)}{resourceStates.skills?.status === "loading" && <span className="muted">Loading skills...</span>}{resourceStates.skills?.status === "ready" && skills.length === 0 && <span className="muted">No skills are registered.</span>}</div></>;
+  const activityPage = <><SectionHeading title="Activity" description="Persisted tool execution history." /><div className="activity-list">{activity.map((event, index) => <div className="activity-item" key={`${event.call_id}-${index}`}><span className={`dot ${event.result?.success ? "online" : ""}`}/><span><b>{event.tool}</b><small>{event.result?.success ? "Completed" : event.result?.error || "Failed"} · {event.timestamp}</small></span></div>)}{resourceStates.activity?.status === "loading" && <span className="muted">Loading activity...</span>}{resourceStates.activity?.status === "ready" && activity.length === 0 && <span className="muted">No activity yet.</span>}</div></>;
   const settingsPage = <SettingsView settings={settings} setSettings={setSettings} saved={settingsSaved} setSaved={setSettingsSaved} onExport={downloadPersonalData} onDeleteAll={deleteAllPersonalData} onError={(message) => setError(message)} />;
 
   return <div className="app-shell"><aside className="sidebar"><div className="brand"><div className="brand-mark"><Sparkles size={19}/></div><div><b>JARVIS</b><small>PERSONAL AI</small></div></div><div className="nav-label">WORKSPACE</div>{nav.map(([label, Icon]) => <button className={`nav-item ${activePage === label ? "active" : ""}`} key={label} onClick={() => setActivePage(label)}><Icon size={17}/><span>{label}</span></button>)}<div className="sidebar-bottom"><div className="connection"><span className={`dot ${backend === "Connected" ? "online" : ""}`}/><span>Backend {backend}</span></div><div className="shortcut"><Command size={13}/> Ctrl + Shift + Space <span>Companion</span></div></div></aside>
-    <main className="main"><header className="topbar"><div><span className="eyebrow">PERSONAL WORKSPACE</span><h1>{activePage}</h1></div><div className="profile-chip"><span className="status-pulse"/>{assistantState}</div></header>{error && <div className="chat-error">{error}<button className="icon-button" onClick={() => setError("")}>Dismiss</button></div>}{activePage === "Overview" && overview}{activePage === "Chat" && chat}{activePage === "Memory" && memory}{activePage === "Schedule" && schedule}{activePage === "Skills" && skillsPage}{activePage === "Activity" && activityPage}{activePage === "Settings" && settingsPage}<footer><Shield size={14}/> Local-first architecture · Actions require permissions</footer></main></div>;
+    <main className="main"><header className="topbar"><div><span className="eyebrow">PERSONAL WORKSPACE</span><h1>{activePage}</h1></div><div className="profile-chip"><span className="status-pulse"/>{assistantState}</div></header>
+      {error && <div className="chat-error">{error}<button className="icon-button" onClick={() => setError("")}>Dismiss</button></div>}
+      {loadFailures.length > 0 && <div className="chat-error" role="status"><span>{[...new Set(loadFailures)].join(" ")}</span> Previously loaded data is retained where available. <button className="small-button" onClick={refresh}>Retry loading data</button></div>}
+      {activePage === "Overview" && overview}{activePage === "Chat" && chat}{activePage === "Memory" && memory}{activePage === "Schedule" && schedule}{activePage === "Skills" && skillsPage}{activePage === "Activity" && activityPage}{activePage === "Settings" && settingsPage}<footer><Shield size={14}/> Local-first architecture · Actions require permissions</footer></main></div>;
 }
 
 function MemoryEditor({ memory, onClose, onSaved, onError }) {
@@ -1149,11 +1230,23 @@ function SettingsView({ settings, setSettings, saved, setSaved, onExport, onDele
     suggestions_require_confirmation: false,
   });
   const [microphones, setMicrophones] = useState([]);
+  const [microphoneStatus, setMicrophoneStatus] = useState("loading");
+  const loadMicrophones = () => {
+    setMicrophoneStatus("loading");
+    Promise.resolve()
+      .then(() => window.jarvis?.microphones())
+      .then((devices) => {
+        if (!Array.isArray(devices)) throw new Error("No microphone response");
+        setMicrophones(devices);
+        setMicrophoneStatus("ready");
+      })
+      .catch(() => setMicrophoneStatus("error"));
+  };
   useEffect(() => {
     if (!settings) return;
     setVoice(settings.voice);
     setMemoryPolicy(settings.memory_policy);
-    window.jarvis?.microphones().then(setMicrophones).catch(() => {});
+    loadMicrophones();
   }, [settings]);
   if (!settings) return <p className="muted">Loading settings...</p>;
   const updateVoice = (key, value) => setVoice((current) => ({ ...current, [key]: value }));
@@ -1205,6 +1298,8 @@ function SettingsView({ settings, setSettings, saved, setSaved, onExport, onDele
       <label><span>Enable voice input <input type="checkbox" checked={voice.input_enabled} onChange={(event) => updateVoice("input_enabled", event.target.checked)} /></span></label>
       <label><span>Enable voice output <input type="checkbox" checked={voice.output_enabled} onChange={(event) => updateVoice("output_enabled", event.target.checked)} /></span></label>
       <label>Microphone<select value={voice.microphone_id} onChange={(event) => updateVoice("microphone_id", event.target.value)}><option value="">Default microphone</option>{microphones.map((item) => <option value={item.id} key={item.id}>{item.label}</option>)}</select></label>
+      {microphoneStatus === "loading" && <span className="muted">Loading microphones...</span>}
+      {microphoneStatus === "error" && <span className="muted">Microphone devices could not be loaded. <button className="small-button" type="button" onClick={loadMicrophones}>Retry</button></span>}
       <label>Recognition language<input value={voice.language} onChange={(event) => updateVoice("language", event.target.value)} placeholder="Automatic detection" /></label>
       <label>TTS voice<input value={voice.tts_voice} onChange={(event) => updateVoice("tts_voice", event.target.value)} /></label>
       <div className="settings-row"><label>Speech rate<input value={voice.tts_rate} onChange={(event) => updateVoice("tts_rate", event.target.value)} /></label><label>Speech volume<input value={voice.tts_volume} onChange={(event) => updateVoice("tts_volume", event.target.value)} /></label></div>

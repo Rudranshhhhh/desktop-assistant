@@ -49,7 +49,15 @@ class PlanningManagerTests(unittest.TestCase):
             }
         )
 
-    def add_task(self, title, duration, priority=3, due_at=None):
+    def add_task(
+        self,
+        title,
+        duration,
+        priority=3,
+        due_at=None,
+        start_at=None,
+        preferred_window=None,
+    ):
         return self.life.create_task(
             {
                 "title": title,
@@ -58,6 +66,8 @@ class PlanningManagerTests(unittest.TestCase):
                 "status": "not_started",
                 "due_at": due_at,
                 "estimated_duration": duration,
+                "start_at": start_at,
+                "preferred_window": preferred_window,
                 "project_id": None,
                 "source_id": None,
             }
@@ -186,6 +196,133 @@ class PlanningManagerTests(unittest.TestCase):
             datetime(2030, 1, 7, 15, tzinfo=timezone.utc),
         )
         self.assertEqual(moved["blocks"][1]["start_datetime"], "2030-01-07T15:00:00+00:00")
+
+    def test_daily_plan_clips_today_to_current_time(self):
+        task = self.add_task("Current-day task", 60)
+        now = datetime(2030, 1, 7, 12, tzinfo=timezone.utc)
+        plan = self.planning.propose("day", self.today, "UTC", now=now)
+        block = next(block for block in plan["blocks"] if block["task_id"] == task["id"])
+        self.assertEqual(block["start_datetime"], "2030-01-07T12:00:00+00:00")
+
+    def test_task_earliest_start_is_respected(self):
+        task = self.add_task(
+            "Later task",
+            60,
+            start_at=datetime(2030, 1, 7, 11, 30, tzinfo=timezone.utc),
+        )
+        plan = self.planning.propose(
+            "day",
+            self.today,
+            "UTC",
+            now=datetime(2030, 1, 7, 8, tzinfo=timezone.utc),
+        )
+        block = next(block for block in plan["blocks"] if block["task_id"] == task["id"])
+        self.assertEqual(block["start_datetime"], "2030-01-07T11:30:00+00:00")
+
+    def test_morning_preferred_window_is_respected(self):
+        task = self.add_task(
+            "Morning task",
+            60,
+            preferred_window={"start_time": "10:00", "end_time": "12:00"},
+        )
+        plan = self.planning.propose(
+            "day",
+            self.today,
+            "UTC",
+            now=datetime(2030, 1, 7, 8, tzinfo=timezone.utc),
+        )
+        block = next(block for block in plan["blocks"] if block["task_id"] == task["id"])
+        self.assertEqual(block["start_datetime"], "2030-01-07T10:00:00+00:00")
+
+    def test_evening_preferred_window_is_respected(self):
+        task = self.add_task(
+            "Evening task",
+            60,
+            preferred_window={"start_time": "16:00", "end_time": "18:00"},
+        )
+        plan = self.planning.propose(
+            "day",
+            self.today,
+            "UTC",
+            now=datetime(2030, 1, 7, 8, tzinfo=timezone.utc),
+        )
+        block = next(block for block in plan["blocks"] if block["task_id"] == task["id"])
+        self.assertEqual(block["start_datetime"], "2030-01-07T16:00:00+00:00")
+
+    def test_deadline_before_available_slot_explains_unscheduled_task(self):
+        task = self.add_task(
+            "Expired window task",
+            60,
+            due_at=datetime(2030, 1, 7, 8, 30, tzinfo=timezone.utc),
+        )
+        plan = self.planning.propose(
+            "day",
+            self.today,
+            "UTC",
+            now=datetime(2030, 1, 7, 8, tzinfo=timezone.utc),
+        )
+        unscheduled = next(
+            item for item in plan["details"]["unscheduled"] if item["task_id"] == task["id"]
+        )
+        self.assertIn("Deadline", unscheduled["reason"])
+
+    def test_task_longer_than_remaining_window_is_not_scheduled(self):
+        self.add_event(
+            datetime(2030, 1, 7, 9, tzinfo=timezone.utc),
+            datetime(2030, 1, 7, 16, tzinfo=timezone.utc),
+        )
+        task = self.add_task("Too long", 120)
+        plan = self.planning.propose(
+            "day",
+            self.today,
+            "UTC",
+            now=datetime(2030, 1, 7, 8, tzinfo=timezone.utc),
+        )
+        self.assertNotIn(task["id"], [block["task_id"] for block in plan["blocks"]])
+        unscheduled = next(
+            item for item in plan["details"]["unscheduled"] if item["task_id"] == task["id"]
+        )
+        self.assertIn("No available window", unscheduled["reason"])
+
+    def test_combined_start_preference_and_deadline_constraints_are_explained(self):
+        task = self.add_task(
+            "Constrained task",
+            60,
+            due_at=datetime(2030, 1, 7, 11, 45, tzinfo=timezone.utc),
+            start_at=datetime(2030, 1, 7, 10, 30, tzinfo=timezone.utc),
+            preferred_window={"start_time": "11:00", "end_time": "12:00"},
+        )
+        plan = self.planning.propose(
+            "day",
+            self.today,
+            "UTC",
+            now=datetime(2030, 1, 7, 8, tzinfo=timezone.utc),
+        )
+        unscheduled = next(
+            item for item in plan["details"]["unscheduled"] if item["task_id"] == task["id"]
+        )
+        self.assertIn("earliest start time", unscheduled["reason"])
+        self.assertIn("preferred scheduling window", unscheduled["reason"])
+        self.assertIn("deadline", unscheduled["reason"])
+
+    def test_preferred_window_uses_availability_timezone(self):
+        self.set_work_hours()
+        self.life.update_schedule_preferences(
+            {"timezone": "America/Los_Angeles", **self.life.schedule_preferences()}
+        )
+        task = self.add_task(
+            "Local-time task",
+            60,
+            preferred_window={"start_time": "10:00", "end_time": "12:00"},
+        )
+        plan = self.planning.propose(
+            "day",
+            self.today,
+            "America/Los_Angeles",
+            now=datetime(2030, 1, 7, 8, tzinfo=timezone.utc),
+        )
+        block = next(block for block in plan["blocks"] if block["task_id"] == task["id"])
+        self.assertEqual(block["start_datetime"], "2030-01-07T18:00:00+00:00")
 
 
 if __name__ == "__main__":

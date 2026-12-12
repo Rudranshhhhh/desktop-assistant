@@ -550,7 +550,12 @@ class LifeManager:
         )
         return values
 
-    def context_text(self, query: str, limit: int = 5) -> str:
+    def context_text(
+        self,
+        query: str,
+        limit: int = 5,
+        now: datetime | None = None,
+    ) -> str:
         lowered = query.casefold()
         date_query = any(word in lowered for word in ("today", "tomorrow", "week", "free"))
         needs_tasks = date_query or any(
@@ -562,8 +567,10 @@ class LifeManager:
         needs_projects = "project" in lowered
         if not (needs_tasks or needs_events or needs_projects):
             return ""
-        now = datetime.now(timezone.utc)
-        until = now + timedelta(days=7)
+        reference_time = now or datetime.now(timezone.utc)
+        if reference_time.tzinfo is None or reference_time.utcoffset() is None:
+            raise ValueError("Life-management context requires an aware current time.")
+        until = reference_time + timedelta(days=7)
         lines = []
         if needs_tasks:
             tasks = self.database.fetch_all(
@@ -571,34 +578,32 @@ class LifeManager:
                 "WHERE status IN ('inbox', 'not_started', 'in_progress', 'blocked') "
                 "AND due_at >= ? AND due_at <= ? "
                 "ORDER BY due_at LIMIT ?",
-                (now.isoformat(), until.isoformat(), limit),
+                (reference_time.isoformat(), until.isoformat(), limit),
             )
             lines.extend(
                 f"- Task: {row['title']} (due {row['due_at']}; {row['status']})"
                 for row in tasks
             )
         if needs_events:
-            events = self.database.fetch_all(
-                "SELECT title, start_datetime, end_datetime, timezone, recurrence_rule, "
-                "location FROM events WHERE is_archived = 0 "
-                "AND start_datetime <= ? ORDER BY start_datetime LIMIT ?",
-                (until.isoformat(), limit * 2),
-            )
+            events = self.events(reference_time, until)
+            seen_occurrences = set()
             for row in events:
-                start = datetime.fromisoformat(row["start_datetime"])
-                end = datetime.fromisoformat(row["end_datetime"])
+                occurrence_key = (
+                    row["id"],
+                    row.get("occurrence_date"),
+                    row["start_datetime"],
+                    row["end_datetime"],
+                )
+                if occurrence_key in seen_occurrences:
+                    continue
+                seen_occurrences.add(occurrence_key)
                 zone = ZoneInfo(row["timezone"])
-                start = start.astimezone(zone)
-                end = end.astimezone(zone)
-                if row["recurrence_rule"]:
-                    while start <= now.astimezone(zone):
-                        start += timedelta(days=7)
-                        end += timedelta(days=7)
-                if now.astimezone(zone) < end and start <= until.astimezone(zone):
-                    lines.append(
-                        f"- Event: {row['title']} at {start.isoformat()} to {end.isoformat()}"
-                        + (f" ({row['location']})" if row["location"] else "")
-                    )
+                start = datetime.fromisoformat(row["start_datetime"]).astimezone(zone)
+                end = datetime.fromisoformat(row["end_datetime"]).astimezone(zone)
+                lines.append(
+                    f"- Event: {row['title']} at {start.isoformat()} to {end.isoformat()}"
+                    + (f" ({row['location']})" if row["location"] else "")
+                )
         if needs_projects:
             projects = self.database.fetch_all(
                 "SELECT name, description, status, target_date FROM projects "

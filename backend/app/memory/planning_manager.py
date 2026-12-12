@@ -30,6 +30,7 @@ class PlanningManager:
         start_date: date,
         timezone_name: str,
         requested_task_ids: list[int] | None = None,
+        now: datetime | None = None,
     ) -> dict[str, Any]:
         if plan_type not in {"day", "week"}:
             raise ValueError("Plan type must be day or week.")
@@ -61,12 +62,16 @@ class PlanningManager:
                 )
 
         events = self._calendar_events(range_start, range_end)
+        reference_time = now or datetime.now(timezone.utc)
+        if reference_time.tzinfo is None or reference_time.utcoffset() is None:
+            raise ValueError("Planning requires an aware current time.")
         availability = [
             self.availability_engine.calculate_day(
                 day,
                 events,
                 timezone_name,
                 planning_preferences,
+                reference_time,
             )
             for day in days
         ]
