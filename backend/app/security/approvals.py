@@ -20,6 +20,13 @@ class ApprovalStore:
         call_id: str = "",
         tool_calls: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        matches = [call for call in (tool_calls or []) if call.get("id") == call_id]
+        if (
+            len(matches) != 1
+            or matches[0].get("tool") != tool
+            or matches[0].get("arguments") != arguments
+        ):
+            raise ValueError("An approval must match exactly one validated tool call.")
         action_id = str(uuid.uuid4())
         expires_at = (datetime.now(timezone.utc) + timedelta(seconds=self.ttl_seconds)).isoformat()
         self.database.execute(
@@ -49,13 +56,31 @@ class ApprovalStore:
         return action
 
     def finish(self, action_id: str, status: str) -> bool:
-        return self.database.execute(
-            "UPDATE pending_actions SET status = ? WHERE id = ? AND status = 'pending'",
-            (status, action_id),
-        ) > 0
+        now = datetime.now(timezone.utc).isoformat()
+        with self.database.transaction() as connection:
+            connection.execute(
+                "UPDATE pending_actions SET status = 'expired' "
+                "WHERE id = ? AND status = 'pending' AND expires_at <= ?",
+                (action_id, now),
+            )
+            cursor = connection.execute(
+                "UPDATE pending_actions SET status = ? "
+                "WHERE id = ? AND status = 'pending' AND expires_at > ?",
+                (status, action_id, now),
+            )
+            return cursor.rowcount > 0
 
     def claim(self, action_id: str) -> bool:
-        return self.database.execute(
-            "UPDATE pending_actions SET status = 'approved' WHERE id = ? AND status = 'pending'",
-            (action_id,),
-        ) > 0
+        now = datetime.now(timezone.utc).isoformat()
+        with self.database.transaction() as connection:
+            connection.execute(
+                "UPDATE pending_actions SET status = 'expired' "
+                "WHERE id = ? AND status = 'pending' AND expires_at <= ?",
+                (action_id, now),
+            )
+            cursor = connection.execute(
+                "UPDATE pending_actions SET status = 'approved' "
+                "WHERE id = ? AND status = 'pending' AND expires_at > ?",
+                (action_id, now),
+            )
+            return cursor.rowcount > 0

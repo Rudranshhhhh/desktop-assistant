@@ -15,6 +15,7 @@ class OrchestrationResult:
     confirmation_required: dict[str, Any] | None = None
     pending_context: list[dict[str, Any]] | None = None
     pending_tool_calls: list[dict[str, Any]] | None = None
+    pending_approvals: list[dict[str, Any]] | None = None
 
 
 class Orchestrator:
@@ -60,7 +61,7 @@ class Orchestrator:
                 return OrchestrationResult(content.strip(), events)
 
             parsed_calls = []
-            confirmation_call = None
+            confirmation_calls = []
             for call in tool_calls:
                 call_id = call.get("id")
                 function = call.get("function", {})
@@ -87,17 +88,38 @@ class Orchestrator:
                         continue
                     parsed_calls.append({"id": call_id, "tool": name, "arguments": arguments})
                     if self.permissions.check(tool.permission) is PermissionDecision.CONFIRMATION_REQUIRED:
-                        confirmation_call = (call_id, name, arguments, tool)
+                        confirmation_calls.append({
+                            "id": call_id,
+                            "tool": name,
+                            "arguments": arguments,
+                            "description": tool.description,
+                        })
                     continue
                 parsed_calls.append({"id": call_id, "tool": name, "arguments": arguments, "precomputed": result})
-            if confirmation_call:
-                call_id, name, arguments, tool = confirmation_call
+
+            if confirmation_calls:
+                # Safe calls may proceed independently. Sensitive/moderate calls are
+                # withheld and each gets its own approval record at the API layer.
+                for call in parsed_calls:
+                    if call["id"] in {item["id"] for item in confirmation_calls}:
+                        continue
+                    result = call.get("precomputed") or await self.registry.execute(
+                        call["tool"], call["arguments"]
+                    )
+                    events.append({"tool": call["tool"], "call_id": call["id"], "result": result})
+                    conversation.append({
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": json.dumps(result),
+                    })
+                first = confirmation_calls[0]
                 return OrchestrationResult(
                     "This action needs your confirmation before I can continue.",
                     events,
-                    {"id": call_id, "tool": name, "arguments": arguments, "description": tool.description},
+                    first,
                     conversation,
                     parsed_calls,
+                    confirmation_calls,
                 )
             for call in parsed_calls:
                 name = call["tool"]
@@ -118,24 +140,58 @@ class Orchestrator:
         context: list[dict[str, Any]],
         tool_calls: list[dict[str, Any]],
         approved_call_id: str,
+        approved_tool: str,
+        approved_arguments: dict[str, Any],
     ) -> OrchestrationResult:
-        selected = next((call for call in tool_calls if call["id"] == approved_call_id), None)
-        if not selected or not self.registry.enabled(selected["tool"]):
-            return OrchestrationResult("The approved tool is no longer available.", [],)
+        matches = [call for call in tool_calls if call.get("id") == approved_call_id]
+        if len(matches) != 1:
+            return OrchestrationResult("The approved tool call could not be verified.", [],)
+        selected = matches[0]
+        if selected.get("tool") != approved_tool or selected.get("arguments") != approved_arguments:
+            return OrchestrationResult("The approved tool call no longer matches its approval.", [],)
+        tool = self.registry.get(approved_tool)
+        if (
+            tool is None
+            or not self.registry.enabled(approved_tool)
+            or self.permissions.check(tool.permission) is not PermissionDecision.CONFIRMATION_REQUIRED
+        ):
+            return OrchestrationResult("The approved tool is no longer available for this approval.", [],)
+        try:
+            validated = self.registry.validate_arguments(approved_tool, approved_arguments)
+        except (TypeError, ValueError):
+            return OrchestrationResult("The approved tool arguments could not be verified.", [],)
+        if validated != approved_arguments:
+            return OrchestrationResult("The approved tool arguments no longer match.", [],)
+
         conversation = list(context)
-        events = []
+        result = await self.registry.execute(approved_tool, validated)
+        events = [{"tool": approved_tool, "call_id": approved_call_id, "result": result}]
+        conversation.append({
+            "role": "tool",
+            "tool_call_id": approved_call_id,
+            "content": json.dumps(result),
+        })
         for call in tool_calls:
-            if not self.registry.enabled(call["tool"]):
-                result = {"success": False, "error": f"Tool disabled: {call['tool']}"}
+            if call.get("id") == approved_call_id:
+                continue
+            other_tool = self.registry.get(call.get("tool", ""))
+            if other_tool and self.permissions.check(other_tool.permission) is PermissionDecision.CONFIRMATION_REQUIRED:
+                result = {"success": False, "error": "This call requires its own approval and was not executed."}
             else:
-                result = await self.registry.execute(call["tool"], call["arguments"])
-            events.append({"tool": call["tool"], "call_id": call["id"], "result": result})
+                # Safe calls and validation failures are already represented in context.
+                continue
             conversation.append({
                 "role": "tool",
                 "tool_call_id": call["id"],
                 "content": json.dumps(result),
             })
-        response = await self.client.chat(conversation, self.registry.schemas())
+        try:
+            response = await self.client.chat(conversation, self.registry.schemas())
+        except GroqClientError:
+            return OrchestrationResult(
+                "The approved action was processed, but JARVIS could not generate a follow-up response.",
+                events,
+            )
         content = response["message"].get("content")
         if not isinstance(content, str) or not content.strip():
             return OrchestrationResult("The action completed, but no final response was returned.", events)

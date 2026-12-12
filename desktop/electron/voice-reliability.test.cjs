@@ -8,7 +8,8 @@ assert.ok(utilitySource.includes("export function approvalOutcomeMessage"));
 assert.ok(utilitySource.includes("Nothing was executed."));
 
 const appSource = fs.readFileSync(path.join(__dirname, "..", "src", "ui", "App.jsx"), "utf8");
-assert.ok(appSource.includes("confirmationVoiceRef.current = Boolean(result.confirmation_required)"));
+assert.ok(appSource.includes("confirmationVoiceRef.current = pendingApprovals.length > 0"));
+assert.ok(appSource.includes("setApprovalQueue(pendingApprovals.slice(1))"));
 assert.ok(appSource.includes("await speakResponse(result.message)"));
 assert.ok(appSource.includes("The requested action was rejected. Nothing was executed."));
 assert.ok(appSource.includes("The approval request expired. Nothing was executed."));

@@ -364,6 +364,7 @@ class ChatResponse(BaseModel):
     model: str
     events: list[dict] = Field(default_factory=list)
     confirmation_required: dict | None = None
+    pending_approvals: list[dict] = Field(default_factory=list)
     conversation_id: str | None = None
     memory_updates: list[dict] = Field(default_factory=list)
     task_updates: list[dict] = Field(default_factory=list)
@@ -412,16 +413,19 @@ async def process_chat(request: ChatRequest, generation: int | None = None) -> C
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     if result.confirmation_required:
         assistant_state.finish("AWAITING_CONFIRMATION", "Approval required.", generation)
-        pending = approvals.create(
-            conversation_id,
-            result.confirmation_required["tool"],
-            result.confirmation_required["arguments"],
-            result.pending_context or messages,
-            result.confirmation_required["id"],
-            result.pending_tool_calls or [],
-        )
-        result.confirmation_required["id"] = pending["id"]
-        result.confirmation_required["expires_at"] = pending["expires_at"]
+        requested_approvals = result.pending_approvals or [result.confirmation_required]
+        result.pending_approvals = []
+        for requested in requested_approvals:
+            pending = approvals.create(
+                conversation_id,
+                requested["tool"],
+                requested["arguments"],
+                result.pending_context or messages,
+                requested["id"],
+                result.pending_tool_calls or [],
+            )
+            result.pending_approvals.append({**requested, "id": pending["id"], "expires_at": pending["expires_at"]})
+        result.confirmation_required = result.pending_approvals[0]
     for event in result.events:
         conversations.add_tool_event(conversation_id, event)
     memory_updates = []
@@ -511,6 +515,7 @@ async def process_chat(request: ChatRequest, generation: int | None = None) -> C
         model=settings.groq_model,
         events=result.events,
         confirmation_required=result.confirmation_required,
+        pending_approvals=result.pending_approvals or [],
         conversation_id=conversation_id,
         memory_updates=memory_updates,
         task_updates=task_updates,
@@ -529,7 +534,8 @@ async def resolve_approval(action_id: str, request: ApprovalRequest):
         assistant_state.finish("IDLE", "Approval expired or already resolved.")
         raise HTTPException(status_code=409, detail="Approval is missing, expired, or already resolved.")
     if not request.approved:
-        approvals.finish(action_id, "rejected")
+        if not approvals.finish(action_id, "rejected"):
+            raise HTTPException(status_code=409, detail="Approval expired or was already resolved.")
         assistant_state.finish("IDLE", "Action rejected.")
         return {"status": "rejected", "message": "Action rejected and not executed."}
     if not approvals.claim(action_id):
@@ -537,7 +543,11 @@ async def resolve_approval(action_id: str, request: ApprovalRequest):
     generation = assistant_state.begin("EXECUTING", f"Running {action['tool']}.")
     try:
         result = await orchestrator.resume_pending(
-            action["context"], action["tool_calls"], action["call_id"]
+            action["context"],
+            action["tool_calls"],
+            action["call_id"],
+            action["tool"],
+            action["arguments"],
         )
     except GroqClientError as exc:
         assistant_state.finish("ERROR", str(exc), generation)

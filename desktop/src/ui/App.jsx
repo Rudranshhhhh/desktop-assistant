@@ -61,6 +61,7 @@ export default function App() {
   const [error, setError] = useState("");
   const [activity, setActivity] = useState([]);
   const [confirmation, setConfirmation] = useState(null);
+  const [approvalQueue, setApprovalQueue] = useState([]);
   const [conversationId, setConversationId] = useState(null);
   const [conversations, setConversations] = useState([]);
   const [memories, setMemories] = useState([]);
@@ -315,7 +316,11 @@ export default function App() {
         ? `${result.message}\n\n${result.memory_warning}`
         : result.message;
       setMessages([...nextMessages, { role: "assistant", content: assistantMessage }]);
-      setConfirmation(result.confirmation_required || null);
+      const pendingApprovals = result.pending_approvals?.length
+        ? result.pending_approvals
+        : result.confirmation_required ? [result.confirmation_required] : [];
+      setConfirmation(pendingApprovals[0] || null);
+      setApprovalQueue(pendingApprovals.slice(1));
       if (result.conversation_id) {
         setConversationId(result.conversation_id);
       }
@@ -334,12 +339,13 @@ export default function App() {
       const result = await window.jarvis?.resolveApproval(confirmation.id, true);
       if (result?.error) throw new Error(result.error);
       setMessages((current) => [...current, { role: "assistant", content: result.message }]);
-      setConfirmation(null);
+      setConfirmation(approvalQueue[0] || null);
+      setApprovalQueue((current) => current.slice(1));
       refresh();
-      if (confirmationVoiceRef.current) {
+      if (confirmationVoiceRef.current && approvalQueue.length === 0) {
         await speakResponse(result.message);
       }
-      confirmationVoiceRef.current = false;
+      if (approvalQueue.length === 0) confirmationVoiceRef.current = false;
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Unable to approve the action.");
     } finally {
@@ -351,12 +357,14 @@ export default function App() {
     if (!confirmation || approvalBusy) return;
     setApprovalBusy(true);
     try {
-      await window.jarvis?.resolveApproval(confirmation.id, false);
-      setConfirmation(null);
-      if (confirmationVoiceRef.current) {
+      const result = await window.jarvis?.resolveApproval(confirmation.id, false);
+      if (result?.error) throw new Error(result.error);
+      setConfirmation(approvalQueue[0] || null);
+      setApprovalQueue((current) => current.slice(1));
+      if (confirmationVoiceRef.current && approvalQueue.length === 0) {
         await speakResponse("The requested action was rejected. Nothing was executed.");
       }
-      confirmationVoiceRef.current = false;
+      if (approvalQueue.length === 0) confirmationVoiceRef.current = false;
       refresh();
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Unable to reject the action.");
@@ -458,8 +466,12 @@ export default function App() {
           if (result?.error) throw new Error(result.error);
           const nextMessages = [...messages, { role: "user", content: result.transcription }];
           setMessages([...nextMessages, { role: "assistant", content: result.message }]);
-          confirmationVoiceRef.current = Boolean(result.confirmation_required);
-          setConfirmation(result.confirmation_required || null);
+          const pendingApprovals = result.pending_approvals?.length
+            ? result.pending_approvals
+            : result.confirmation_required ? [result.confirmation_required] : [];
+          confirmationVoiceRef.current = pendingApprovals.length > 0;
+          setConfirmation(pendingApprovals[0] || null);
+          setApprovalQueue(pendingApprovals.slice(1));
           if (result.conversation_id) {
             setConversationId(result.conversation_id);
             refresh();
